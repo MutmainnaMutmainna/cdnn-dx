@@ -1,0 +1,23 @@
+# ---- Data dan objek R (jangan diunggah) ----
+*.rds
+*.RData
+*.rda
+.Rhistory
+.Rproj.user/
+*.xlsx
+*.xls
+*.csv
+*.sav
+
+# ---- Hasil knit (memuat kunci dan Q-matrix) ----
+*.html
+*_files/
+*_cache/
+
+# ---- Deploy shinyapps.io ----
+rsconnect/
+
+# ---- File sistem ----
+.DS_Store
+Thumbs.db
+desktop.ini
