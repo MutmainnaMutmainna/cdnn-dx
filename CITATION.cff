@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this code or the CDNN-Dx application, please cite it as below."
+title: "CDNN-Dx: Cognitive Diagnostic Neural Network for Physics Misconception Diagnosis"
+type: software
+authors:
+  - name: "Mutmainna"
+    affiliation: "Universitas Negeri Yogyakarta"
+version: "1.0.0"
+date-released: "2026-12-03"
+license: MIT
+url: "https://ib8qz7-mutmainna-mutmainna02022.shinyapps.io/cdnn-dx/"
+keywords:
+  - cognitive diagnostic model
+  - artificial neural network
+  - Force Concept Inventory
+  - misconception diagnosis
+  - physics education
+  - R Shiny
+references:
+  - type: dataset
+    title: "Students' Multiple Choice Responses for Learning Analytics in Physics Education Research (SMCR-LAPER) Dataset"
+    authors:
+      - name: "Mutmainna"
+    year: 2025
+    version: "6"
+    publisher:
+      name: "Mendeley Data"
+    doi: "10.17632/j6x6n422sh.6"

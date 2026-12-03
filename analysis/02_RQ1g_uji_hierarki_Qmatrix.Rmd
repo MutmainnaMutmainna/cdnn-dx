@@ -1,0 +1,305 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    df_print: paged
+---
+
+ 
+
+```{r}
+# ============================================================
+# UJI EMPIRIK Q-MATRIX: HIERARKI ATRIBUT KONSEP FCI
+# Non-Hierarkis (VERSI 1) vs Hierarkis (VERSI 2)
+# Packages: GDINA, readxl
+# ============================================================
+
+library(readxl)
+library(GDINA)
+
+# ============================================================
+# BLOK 1: BACA Q-MATRIX (OPTION-LEVEL → ITEM-LEVEL)
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("BLOK 1: BACA & EKSTRAK Q-MATRIX\n")
+cat(strrep("=", 60), "\n\n")
+# Baca dua sheet dari file Q-matrix
+# Asumsi: kolom 1 = nama baris (Q1_A ... Q30_E)
+#         kolom 2-7 = A1, A2, A3, A4, A5, A6
+qmat_opt_v1 <- read_excel("Q-MATRIXS 21SEP26.xlsx",
+                           sheet = "VERSI 1",
+                           col_names = TRUE)
+
+qmat_opt_v2 <- read_excel("Q-MATRIXS 21SEP26.xlsx",
+                           sheet = "VERSI 2",
+                           col_names = TRUE)
+
+# Simpan nama baris dan konversi ke matriks
+row_labels <- as.character(qmat_opt_v1[[1]])
+
+mat_v1 <- as.matrix(qmat_opt_v1[, 2:7])
+mat_v2 <- as.matrix(qmat_opt_v2[, 2:7])
+rownames(mat_v1) <- row_labels
+rownames(mat_v2) <- row_labels
+
+cat(paste0("✓ Q-matrix VERSI 1 dibaca: ",
+           nrow(mat_v1), " baris × ", ncol(mat_v1), " kolom\n"))
+cat(paste0("✓ Q-matrix VERSI 2 dibaca: ",
+           nrow(mat_v2), " baris × ", ncol(mat_v2), " kolom\n\n"))
+# ── Ekstrak item-level Q-matrix ─────────────────────────────
+# Keyed option = baris yang memiliki nilai 1 di kolom A
+# (jawaban benar diidentifikasi dari Q-matrix)
+# Untuk setiap item Q1-Q30, ambil baris opsi yang dikodekan benar
+
+n_item <- 30
+
+extract_item_qmat <- function(mat_full, label = "") {
+  item_qmat <- matrix(0L, nrow = n_item, ncol = 6,
+                      dimnames = list(
+                        paste0("Q", 1:n_item),
+                        colnames(mat_full)
+                      ))
+  
+  for (i in seq_len(n_item)) {
+    # Cari baris untuk item ke-i: pola "Q{i}_"
+    idx <- grep(paste0("^Q", i, "_"), rownames(mat_full))
+    
+    if (length(idx) == 0) {
+      warning(paste("Item Q", i, "tidak ditemukan"))
+      next
+    }
+    
+    sub  <- mat_full[idx, , drop = FALSE]
+    sums <- rowSums(sub)
+    
+    # Baris dengan nilai positif = keyed option
+    keyed <- which(sums > 0)
+    
+    if (length(keyed) == 0) {
+      warning(paste("Tidak ada keyed option untuk Q", i))
+    } else {
+      # Jika lebih dari satu (tidak seharusnya), ambil pertama
+      item_qmat[i, ] <- sub[keyed[1], ]
+    }
+  }
+  cat(paste0("✓ Item-level Q-matrix [", label, "] diekstrak: ",
+             nrow(item_qmat), " item × ",
+             ncol(item_qmat), " atribut\n"))
+  return(item_qmat)
+}
+
+Q_nonhier <- extract_item_qmat(mat_v1, "VERSI 1 — Non-Hierarkis")
+Q_hier    <- extract_item_qmat(mat_v2, "VERSI 2 — Hierarkis")
+cat("\n--- Q_nonhier (5 item pertama) ---\n")
+print(head(Q_nonhier, 5))
+cat("\n--- Q_hier (5 item pertama) ---\n")
+print(head(Q_hier, 5))
+# ============================================================
+# BLOK 2: BACA DATA RESPONS MENTAH & SCORING
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("BLOK 2: BACA DATA RESPONS MENTAH & SCORING\n")
+cat(strrep("=", 60), "\n\n")
+# Baca data respons mentah (A-E)
+resp_mentah <- read_excel("DATAQMATRIX.xlsx", sheet = "RESPONS2")
+cat(paste0("✓ Data mentah dibaca: ",
+           nrow(resp_mentah), " baris × ",
+           ncol(resp_mentah), " kolom\n"))
+# Baca kunci jawaban
+kunci_raw <- read_excel("DATAQMATRIX.xlsx", sheet = "KEY")
+
+# Identifikasi kolom item Q1-Q30
+item_cols <- paste0("Q", 1:n_item)
+
+# Cek kelengkapan kolom di data respons
+missing_resp <- setdiff(item_cols, names(resp_mentah))
+if (length(missing_resp) > 0)
+  stop(paste("Kolom tidak ditemukan di RESPONS2:",
+             paste(missing_resp, collapse = ", ")))
+
+# Cek kelengkapan kolom di kunci
+missing_key <- setdiff(item_cols, names(kunci_raw))
+if (length(missing_key) > 0)
+  stop(paste("Kolom tidak ditemukan di KEY:",
+             paste(missing_key, collapse = ", ")))
+
+# Ekstrak kunci jawaban sebagai vektor bernama
+kunci_vec <- toupper(as.character(unlist(kunci_raw[1, item_cols])))
+names(kunci_vec) <- item_cols
+cat(paste0("✓ Kunci jawaban: ",
+           paste(head(kunci_vec, 5), collapse = " "), " ...\n"))
+# Scoring: bandingkan tiap respons dengan kunci → 0/1
+resp_01 <- matrix(0L,
+                  nrow = nrow(resp_mentah),
+                  ncol = n_item,
+                  dimnames = list(NULL, item_cols))
+
+for (j in item_cols) {
+  resp_j   <- toupper(trimws(as.character(resp_mentah[[j]])))
+  resp_01[, j] <- as.integer(resp_j == kunci_vec[j])
+}
+
+resp_01 <- as.data.frame(resp_01)
+N       <- nrow(resp_01)
+
+cat(paste0("✓ Scoring selesai: N = ", N, " responden\n"))
+cat(paste0("  Proporsi benar rata-rata: ",
+           round(mean(as.matrix(resp_01), na.rm = TRUE), 3), "\n\n"))
+# Matriks untuk GDINA
+resp_mat <- as.matrix(resp_01)
+mode(resp_mat) <- "integer"
+
+# ============================================================
+# BLOK 3: FIT DINA — NON-HIERARKIS vs HIERARKIS
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("BLOK 3: FIT DINA\n")
+cat(strrep("=", 60), "\n\n")
+cat("Fitting DINA Non-Hierarkis (VERSI 1)...\n")
+fit_v1 <- tryCatch(
+  GDINA(dat = resp_mat, Q = Q_nonhier, model = "DINA", verbose = 0),
+  error = function(e) { cat("  ⚠ Error:", e$message, "\n"); NULL }
+)
+if (!is.null(fit_v1)) cat("  ✓ Selesai\n\n")
+cat("Fitting DINA Hierarkis (VERSI 2)...\n")
+fit_v2 <- tryCatch(
+  GDINA(dat = resp_mat, Q = Q_hier, model = "DINA", verbose = 0),
+  error = function(e) { cat("  ⚠ Error:", e$message, "\n"); NULL }
+)
+if (!is.null(fit_v2)) cat("  ✓ Selesai\n\n")
+# ============================================================
+# BLOK 4: PERBANDINGAN FIT
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("BLOK 4: PERBANDINGAN FIT MODEL\n")
+cat(strrep("=", 60), "\n\n")
+get_fit <- function(fit_obj, label) {
+  if (is.null(fit_obj)) return(NULL)
+  
+  # Absolute fit
+  abs_fit <- tryCatch(
+    modelfit(fit_obj),
+    error = function(e) {
+      cat("  ⚠ modelfit gagal untuk", label, ":", e$message, "\n")
+      NULL
+    }
+  )
+  
+  # Relative fit dari slot testfit
+  tf <- fit_obj$testfit
+  
+  data.frame(
+    Model  = label,
+    logLik = round(-tf$Deviance / 2,  2),
+    AIC    = round(tf$AIC,            2),
+    BIC    = round(tf$BIC,            2),
+    RMSEA2 = if (is.null(abs_fit)) NA else round(abs_fit$RMSEA2, 4),
+    SRMSR  = if (is.null(abs_fit)) NA else round(abs_fit$SRMSR,  4),
+    stringsAsFactors = FALSE
+  )
+}
+
+#extract(fit_v1, "options")
+
+df_v1 <- get_fit(fit_v1, "Non-Hierarkis (V1)")
+df_v2 <- get_fit(fit_v2, "Hierarkis     (V2)")
+
+df_compare <- rbind(df_v1, df_v2)
+df_compare$Delta_AIC  <- round(df_compare$AIC - min(df_compare$AIC, na.rm=TRUE), 2)
+df_compare$Delta_BIC  <- round(df_compare$BIC - min(df_compare$BIC, na.rm=TRUE), 2)
+df_compare$Best_BIC   <- ifelse(df_compare$Delta_BIC == 0, "✓", "")
+
+cat("Tabel Perbandingan:\n\n")
+print(df_compare[, c("Model","AIC","BIC","Delta_AIC",
+                      "Delta_BIC","RMSEA2","SRMSR","Best_BIC")],
+      row.names = FALSE)
+cat("\nReferensi RMSEA2:\n")
+cat("  < 0.05          : fit baik\n")
+cat("  0.05 – 0.08     : fit dapat diterima\n")
+cat("  > 0.10          : fit buruk\n\n")
+# ============================================================
+# BLOK 5: CEK PELANGGARAN HIERARKI (6 ATRIBUT)
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("BLOK 5: CEK PELANGGARAN HIERARKI\n")
+cat(strrep("=", 60), "\n\n")
+cat("Hierarki yang diuji:\n")
+cat("  A1 (Kinematika) → A2 (Jenis Gaya) → A3 (Hukum I Newton) →\n")
+cat("  A4 (Superposisi) → A5 (Hukum II Newton) → A6 (Hukum III Newton)\n\n")
+# Gunakan profil MAP dari model NON-HIERARKIS untuk mengecek
+# seberapa sering data secara alami melanggar hierarki
+if (!is.null(fit_v1)) {
+  mastery <- as.data.frame(personparm(fit_v1, what = "MAP"))
+  mastery <- mastery[, -ncol(mastery), drop = FALSE]  # buang kolom "multiple modes" (lih. TAHAP 4D)
+  colnames(mastery) <- colnames(Q_nonhier)  # A1..A6
+
+  # Urutan rantai yang diuji -- GANTI vektor ini kalau mau uji
+  # kandidat urutan lain (mis. tukar posisi A3-A4-A5)
+  urutan_hierarki <- c("A1", "A2", "A3", "A4", "A5", "A6")
+
+  # Pelanggaran per PASANGAN BERURUTAN (5 pasangan utk 6 atribut,
+  # bukan 3 lagi spt versi 4-atribut) -- dihitung generik via loop
+  # supaya gampang diubah kalau urutan kandidatnya berbeda
+  n_pasang <- length(urutan_hierarki) - 1
+  viol_list <- vector("list", n_pasang)
+  nama_viol <- character(n_pasang)
+
+  cat("Pelanggaran per pasang atribut:\n")
+  for (i in seq_len(n_pasang)) {
+    atr_bawah <- urutan_hierarki[i]       # prasyarat
+    atr_atas  <- urutan_hierarki[i + 1]   # atribut yg butuh prasyarat itu
+
+    viol <- mastery[[atr_atas]] == 1 & mastery[[atr_bawah]] == 0
+    viol_list[[i]] <- viol
+    nama_viol[i] <- paste0(atr_atas, "=1 tanpa ", atr_bawah, "=1")
+
+    cat(paste0("  ", nama_viol[i], " : ", sum(viol), " (",
+               round(mean(viol)*100, 1), "%)\n"))
+  }
+
+  viol_any <- Reduce(`|`, viol_list)
+  cat(paste0("  Total (≥1 pelanggaran): ", sum(viol_any), " (",
+             round(mean(viol_any)*100, 1), "%)\n\n"))
+
+  cat("Interpretasi pelanggaran:\n")
+  cat("  < 5%  → hierarki sangat didukung data\n")
+  cat("  5–15% → hierarki cukup didukung\n")
+  cat("  > 15% → hierarki lemah, pertimbangkan revisi\n\n")
+
+  # Ringkasan tabel -- memudahkan baca sekaligus & ekspor
+  tbl_pelanggaran <- data.frame(
+    Pasangan = nama_viol,
+    N_Pelanggaran = sapply(viol_list, sum),
+    Persen = round(sapply(viol_list, mean) * 100, 1)
+  )
+  cat("Ringkasan (tabel):\n")
+  print(tbl_pelanggaran, row.names = FALSE)
+  cat("\n")
+}
+# ============================================================
+# BLOK 6: RINGKASAN KEPUTUSAN
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("RINGKASAN KEPUTUSAN\n")
+cat(strrep("=", 60), "\n\n")
+if (!is.null(df_compare)) {
+  best <- df_compare$Model[which.min(df_compare$BIC)]
+  cat(paste0("Model terbaik (BIC) : ", trimws(best), "\n"))
+  cat(paste0("RMSEA2 Non-Hierarkis: ",
+             df_compare$RMSEA2[1], "\n"))
+  cat(paste0("RMSEA2 Hierarkis    : ",
+             df_compare$RMSEA2[2], "\n\n"))
+
+  if (grepl("V2", best)) {
+    cat("→ KESIMPULAN: Hierarki A1→A2→A3→A4 DIDUKUNG secara empirik.\n")
+    cat("  Gunakan Q_hier (VERSI 2) untuk pipeline CDM → ANN.\n")
+  } else {
+    cat("→ KESIMPULAN: Model non-hierarkis lebih fit.\n")
+    cat("  Pertimbangkan revisi struktur hierarki atau\n")
+    cat("  gunakan Q_nonhier (VERSI 1).\n")
+  }
+}
+cat("\n", strrep("=", 60), "\n")
+```
+
+

@@ -1,0 +1,1356 @@
+---
+title: "UJI VALIDITAS DAN RELIABILITAS"
+output:
+  html_document:
+    df_print: paged
+---
+
+#A. KONFIGURASI
+```{r}
+CONFIG <- list(
+  file_path        = "DATA UJI VALID_RELIABEL_DISATUKAN.xlsx",   
+  sheet_response   = "Sheet1",             
+  sheet_key        = "Sheet2",             
+  sheet_expert     = "Sheet6_ExpertRating",
+  sheet_fci        = "Sheet3",             
+  sheet_fmce_resp  = "Sheet4",             
+  sheet_fmce_key   = "Sheet5",
+  sheet_expertQM   = "Sheet7_ExpertRatingQm",
+  sheet_pretest    = "PreTest",
+  sheet_posttest   = "Post_Test",
+  id_col           = "ID",                 
+  aiken_scale      = c(1, 4),              
+  essential_cutoff = 3,                    
+  seed             = 123
+)
+set.seed(CONFIG$seed)
+
+```
+
+
+#1. PAKET YANG DIBUTUHKAN
+```{r}
+library(readxl) 
+library(openxlsx)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(psych)
+library(GPArotation)
+library(lavaan)
+library(mirt)
+library(mokken)
+library(nortest)
+library(moments)
+library(corrplot)
+
+```
+
+
+
+#2. READ DATA
+```{r}
+read_data <- function() {
+  sheet_list <- readxl::excel_sheets(CONFIG$file_path)
+  get_sheet <- function(name) {
+    if (name %in% sheet_list) {
+      as.data.frame(readxl::read_excel(CONFIG$file_path, sheet = name))
+    } else {
+      warning("Sheet '", name, "' was not found in the input file.")
+      NULL
+    }
+  }
+  list(
+    response      = get_sheet(CONFIG$sheet_response),
+    key           = get_sheet(CONFIG$sheet_key),
+    expert        = get_sheet(CONFIG$sheet_expert),
+    fci_response  = get_sheet(CONFIG$sheet_fci),
+    fmce_response = get_sheet(CONFIG$sheet_fmce_resp),
+    fmce_key      = get_sheet(CONFIG$sheet_fmce_key),
+    expertQM      = get_sheet(CONFIG$sheet_expertQM),
+    pretest       = get_sheet(CONFIG$sheet_pretest),
+    posttest      = get_sheet(CONFIG$sheet_posttest)
+  )
+}
+
+# raw answers -> 0/1 based on the answer key
+score_binary <- function(item_df, key) {
+  stopifnot(ncol(item_df) == length(key))
+  result <- as.data.frame(mapply(function(col, k) {
+    as.integer(toupper(trimws(as.character(col))) == toupper(trimws(as.character(k))))
+  }, item_df, key, SIMPLIFY = FALSE))
+  names(result) <- names(item_df)
+  result
+}
+
+dat <- read_data()
+id_col  <- CONFIG$id_col
+item_df <- dat$response[, setdiff(names(dat$response), id_col), drop = FALSE]
+key     <- as.character(unlist(dat$key[1, setdiff(names(dat$key), id_col)]))
+if (length(key) != ncol(item_df)) key <- as.character(dat$key[[ncol(dat$key)]])
+score_mat   <- score_binary(item_df, key)
+total_score <- rowSums(score_mat, na.rm = TRUE)
+
+```
+
+
+```{r}
+cat("sheet_fmce_key :", CONFIG$sheet_fmce_key, "\n")
+cat("sheet_expertQM :", CONFIG$sheet_expertQM, "\n")
+cat("sheet_pretest  :", CONFIG$sheet_pretest, "\n")
+cat("sheet_posttest :", CONFIG$sheet_posttest, "\n")
+```
+
+
+
+#SECTION A. CONTENT VALIDITY (Aiken's V & Lawshe's CVR)
+
+#RQ1a
+#1. Aiken's V
+```{r}
+{
+  rating_mat <- dat$expert[, -1, drop = FALSE]
+  rownames(rating_mat) <- dat$expert[[1]]
+
+  lo <- CONFIG$aiken_scale[1]; hi <- CONFIG$aiken_scale[2]
+  c_cat <- hi - lo
+
+  aiken_v <- do.call(rbind, lapply(seq_len(nrow(rating_mat)), function(i) {
+    r  <- as.numeric(rating_mat[i, ]); r <- r[!is.na(r)]
+    ni <- length(r)
+    V  <- sum(r - lo) / (ni * c_cat)
+    se <- sqrt((V * (1 - V)) / (ni * c_cat))
+    z  <- qnorm(0.975)
+    data.frame(
+      Item = rownames(rating_mat)[i], n_rater = ni,
+      Aiken_V = round(V, 3),
+      Lower_CI = round(max(0, V - z * se), 3),
+      Upper_CI = round(min(1, V + z * se), 3)
+    )
+  }))
+  aiken_v_overall <- round(mean(aiken_v$Aiken_V), 3)
+
+  print(aiken_v)
+  cat("Overall Aiken's V:", aiken_v_overall, "\n")
+}
+```
+
+
+#2. Lawshe's CVR
+```{r}
+{
+  rating_mat <- dat$expert[, -1, drop = FALSE]
+  rownames(rating_mat) <- dat$expert[[1]]
+  cutoff <- CONFIG$essential_cutoff
+
+  cvr <- do.call(rbind, lapply(seq_len(nrow(rating_mat)), function(i) {
+    r  <- as.numeric(rating_mat[i, ]); r <- r[!is.na(r)]
+    Nn <- length(r)
+    ne <- sum(r >= cutoff, na.rm = TRUE)
+    data.frame(
+      Item = rownames(rating_mat)[i], n_rater = Nn, n_essential = ne,
+      CVR = round((ne - Nn / 2) / (Nn / 2), 3)
+    )
+  }))
+  cvr_overall <- round(mean(cvr$CVR), 3)
+
+  print(cvr)
+  cat("Overall CVR (CVI):", cvr_overall, "\n")
+}
+
+```
+
+#RQ1b
+# SECTION B1. CTT - ITEM DIFFICULTY
+```{r}
+{
+  p <- colMeans(score_mat, na.rm = TRUE)
+  difficulty <- data.frame(
+    Item = names(score_mat), P_Value = round(p, 3),
+    Category = cut(p, breaks = c(-Inf, 0.3, 0.7, Inf),
+                    labels = c("Difficult", "Moderate", "Easy"))
+  )
+  print(difficulty)
+}
+```
+
+
+# SECTION B1. CTT - DISCRIMINATION INDEX
+```{r}
+{
+  n <- nrow(score_mat)
+  cutoff_n  <- ceiling(0.27 * n)
+  order_idx <- order(total_score, decreasing = TRUE)
+  upper <- score_mat[order_idx[1:cutoff_n], , drop = FALSE]
+  lower <- score_mat[order_idx[(n - cutoff_n + 1):n], , drop = FALSE]
+
+  D   <- colMeans(upper, na.rm = TRUE) - colMeans(lower, na.rm = TRUE)
+  rpb <- sapply(seq_along(score_mat), function(j) {
+    item <- score_mat[[j]]; rest <- total_score - item
+    suppressWarnings(cor(item, rest, use = "pairwise.complete.obs"))
+  })
+
+  discrimination <- data.frame(
+    Item = names(score_mat), D_Index = round(D, 3),
+    D_Category = cut(D, breaks = c(-Inf, 0.19, 0.29, 0.39, Inf),
+                      labels = c("Poor", "Fair", "Good", "Excellent")),
+    r_point_biserial = round(rpb, 3)
+  )
+  print(discrimination)
+}
+```
+
+
+# SECTION B1. CTT - DISTRACTOR ANALYSIS
+```{r}
+{
+  n <- nrow(item_df)
+  cutoff_n  <- ceiling(0.27 * n)
+  order_idx <- order(total_score, decreasing = TRUE)
+  idx_upper <- order_idx[1:cutoff_n]
+  idx_lower <- order_idx[(n - cutoff_n + 1):n]
+
+  distractors <- do.call(rbind, lapply(seq_along(item_df), function(j) {
+    options <- na.omit(unique(toupper(trimws(as.character(item_df[[j]])))))
+    tab_upper <- table(factor(toupper(trimws(as.character(item_df[[j]][idx_upper]))), levels = options))
+    tab_lower <- table(factor(toupper(trimws(as.character(item_df[[j]][idx_lower]))), levels = options))
+    data.frame(
+      Item = names(item_df)[j], Option = options,
+      Key = toupper(trimws(as.character(key[j]))),
+      Prop_Upper_Group = round(as.numeric(tab_upper) / cutoff_n, 3),
+      Prop_Lower_Group = round(as.numeric(tab_lower) / cutoff_n, 3)
+    )
+  }))
+  print(distractors)
+}
+
+```
+
+
+# SECTION B1. CTT - RELIABILITY (CRONBACH'S ALPHA & MCDONALD'S OMEGA)
+```{r, fig.width=7, fig.height=10}
+{
+  # Analisis reliabilitas
+  alpha_result <- psych::alpha(score_mat, warnings = FALSE)
+  omega_result <- psych::omega(score_mat, plot = TRUE, warnings = FALSE)
+
+  # Ringkasan reliabilitas
+  cat("Cronbach's Alpha :", round(alpha_result$total$raw_alpha, 3), "\n")
+  cat("McDonald's Omega :", round(omega_result$omega.tot, 3), "\n\n")
+
+  # Statistik item
+  item_stats <- alpha_result$item.stats
+
+  # Alpha jika item dihapus
+  alpha_deleted <- alpha_result$alpha.drop
+
+  # Gabungkan hasil
+  hasil_reliabilitas <- data.frame(
+    Item = rownames(item_stats),
+    raw.r = round(item_stats$raw.r, 3),
+    std.r = round(item_stats$std.r, 3),
+    r.cor = round(item_stats$r.cor, 3),
+    r.drop = round(item_stats$r.drop, 3),
+    mean = round(item_stats$mean, 3),
+    sd = round(item_stats$sd, 3),
+    Alpha_if_Item_Deleted = round(alpha_deleted$raw_alpha, 3)
+  )
+
+  print(hasil_reliabilitas)
+}
+```
+
+
+# SECTION B2. IRT - SAMPLE SIZE CHECK FOR EFA
+```{r}
+{
+  n <- nrow(score_mat); k <- ncol(score_mat)
+  efa_sample_ratio <- round(n / k, 2)
+  cat("N =", n, " | Items =", k, " | N/item ratio =", efa_sample_ratio, "\n")
+}
+```
+
+
+# SECTION B2. IRT - NORMALITY TEST (TOTAL SCORE)
+```{r}
+{
+  n <- nrow(score_mat)
+  normality_method <- if (n < 50) "Shapiro-Wilk" else "Lilliefors (Kolmogorov-Smirnov)"
+  normality_result <- if (n < 50) shapiro.test(total_score) else nortest::lillie.test(total_score)
+  skew <- moments::skewness(total_score)
+  kurt <- moments::kurtosis(total_score) - 3
+
+  cat("Method:", normality_method, "\n")
+  print(normality_result)
+  cat("Skewness:", round(skew, 3), " | Excess Kurtosis:", round(kurt, 3), "\n")
+
+  # Normal P-P Plot (shown in the Plots pane)
+  qqnorm(total_score, main = "Normal P-P Plot of Total Score")
+  qqline(total_score, col = "red")
+}
+```
+
+
+# SECTION B2. IRT - KMO & BARTLETT'S TEST
+```{r}
+{
+  R <- cor(score_mat, use = "pairwise.complete.obs")
+  kmo_result <- psych::KMO(R)
+  bartlett_result <- psych::cortest.bartlett(R, n = nrow(score_mat))
+
+  print(kmo_result)
+  print(bartlett_result)
+}
+```
+
+
+# SECTION B2. IRT - MULTICOLLINEARITY / SINGULARITY CHECK
+```{r}
+{
+  R <- cor(score_mat, use = "pairwise.complete.obs")
+  det_R <- det(R)
+  cat("Correlation matrix determinant:", format(det_R, scientific = TRUE), "\n")
+  corrplot::corrplot(R, method = "color", type = "upper", tl.cex = 0.6)
+}
+```
+
+
+# SECTION B2. IRT - EFA (PARALLEL ANALYSIS, FACTOR EXTRACTION, ITEM LOADINGS)
+```{r}
+{
+  # Parallel analysis + scree plot (shown in the Plots pane)
+  parallel_result <- psych::fa.parallel(score_mat, fm = "ml", fa = "fa",
+                                         main = "Scree Plot & Parallel Analysis")
+  n_factors <- max(1, parallel_result$nfact)
+
+  efa <- psych::fa(score_mat, nfactors = n_factors, fm = "ml", rotate = "oblimin")
+  loading_df <- as.data.frame(unclass(efa$loadings))
+  loading_df$Item <- rownames(loading_df)
+  loading_df <- loading_df[, c("Item", setdiff(names(loading_df), "Item"))]
+  loading_df$Communality <- round(efa$communality, 3)
+
+  cat("Suggested number of factors:", n_factors, "\n")
+  print(loading_df)
+}
+```
+
+
+# SECTION B2. IRT - EFA (PARALLEL ANALYSIS, FACTOR EXTRACTION, ITEM LOADINGS)
+```{r}
+{
+  # Parallel analysis 
+  parallel_result <- psych::fa.parallel(score_mat, fm = "ml", fa = "fa",
+                                         plot = FALSE)
+  n_factors <- max(1, parallel_result$nfact)
+  nvar <- length(parallel_result$fa.values)
+
+  # -------- Plot manual: segitiga -> kotak, warna merah --------
+  ylim_range <- range(c(parallel_result$fa.values,
+                         parallel_result$fa.sim,
+                         parallel_result$fa.simr))
+
+  plot(1:nvar, parallel_result$fa.values, type = "b",
+       pch = 15, col = "red", lty = "solid", lwd = 1.5, cex = 1.1,
+       main = "Scree Plot & Parallel Analysis",
+       xlab = "Factor Number",
+       ylab = "eigen values of principal factors",
+       ylim = ylim_range)
+
+  points(1:nvar, parallel_result$fa.sim,  type = "l", lty = "dotted", col = "blue")
+  points(1:nvar, parallel_result$fa.simr, type = "l", lty = "dashed", col = "black")
+  abline(h = 1, lty = "dashed", col = "grey40")
+
+  legend("topright",
+         c("FA  Actual Data", " FA  Simulated Data", " FA  Resampled Data"),
+         col = c("red", "blue", "black"),
+         pch = c(15, NA, NA),
+         lty = c("solid", "dotted", "dashed"),
+         text.col = "green4", bg = "gray90")
+  # ---------------------------------------------------------------
+
+  efa <- psych::fa(score_mat, nfactors = n_factors, fm = "ml", rotate = "oblimin")
+  loading_df <- as.data.frame(unclass(efa$loadings))
+  loading_df$Item <- rownames(loading_df)
+  loading_df <- loading_df[, c("Item", setdiff(names(loading_df), "Item"))]
+  loading_df$Communality <- round(efa$communality, 3)
+  cat("Suggested number of factors:", n_factors, "\n")
+  print(loading_df)
+}
+```
+
+
+# SECTION B2. IRT - CFA (UNIDIMENSIONAL MODEL FIT)
+```{r}
+{
+  item_names <- names(score_mat)
+  cfa_model <- paste0("F1 =~ ", paste(item_names, collapse = " + "))
+  cfa_fit <- lavaan::cfa(cfa_model, data = score_mat, ordered = item_names, std.lv = TRUE)
+
+  fit_measures <- lavaan::fitMeasures(cfa_fit, c("chisq", "df", "pvalue.scaled",
+                                                   "rmsea", "cfi", "tli", "srmr"))
+  print(fit_measures)
+}
+```
+
+# SECTION B2. IRT - 1PL, 2PL, 3PL MODELING (AIC/BIC COMPARISON)
+```{r}
+{
+  mod_1pl <- mirt::mirt(score_mat, 1, itemtype = "1PL", verbose = FALSE)
+  mod_2pl <- mirt::mirt(score_mat, 1, itemtype = "2PL", verbose = FALSE)
+  mod_3pl <- mirt::mirt(score_mat, 1, itemtype = "3PL", verbose = FALSE)
+
+  irt_comparison <- as.data.frame(mirt::anova(mod_1pl, mod_2pl, mod_3pl, verbose = FALSE))
+  irt_comparison$Model <- c("1PL", "2PL", "3PL")
+  print(irt_comparison)
+
+  best_model_name <- irt_comparison$Model[which.min(irt_comparison$BIC)]
+  model_list <- list(`1PL` = mod_1pl, `2PL` = mod_2pl, `3PL` = mod_3pl)
+  selected_model <- model_list[[best_model_name]]
+  cat("Best model (lowest BIC):", best_model_name, "\n")
+}
+```
+
+
+# SECTION B2. IRT - ICC PLOT (ITEM CHARACTERISTIC CURVE, SELECTED MODEL)
+```{r}
+{
+  # Uses `selected_model` from the modeling section above
+  print(mirt::plot(selected_model, type = "trace",
+                    main = paste0("Item Characteristic Curve - ", best_model_name, " Model")))
+}
+```
+
+# SECTION B2. IRT - IIF & TEST INFORMATION / SE PLOTS (RELIABILITY)
+```{r}
+{
+  print(mirt::plot(selected_model, type = "infotrace",
+                    main = paste0("Item Information Function - ", best_model_name, " Model")))
+  print(mirt::plot(selected_model, type = "infoSE",
+                    main = paste0("Test Information & Standard Error - ", best_model_name, " Model")))
+
+  irt_reliability <- mirt::empirical_rxx(mirt::fscores(selected_model, full.scores.SE = TRUE))
+  cat("Empirical reliability (", best_model_name, "):", round(irt_reliability[1], 3), "\n")
+}
+```
+```{r}
+Theta <- matrix(seq(-6, 6, by = 0.01))
+info  <- testinfo(mod_2pl, Theta)
+se    <- 1 / sqrt(info)
+range(Theta[se < 0.50])   # batas rentang dengan kriteria SE < 0,50
+```
+
+
+
+# SECTION B2. IRT - LOCAL INDEPENDENCE (YEN'S Q3)
+```{r}
+{
+  Q3 <- mirt::residuals(selected_model, type = "Q3", verbose = FALSE)
+  diag(Q3) <- NA
+  cat("Maximum |Q3|:", round(max(abs(Q3), na.rm = TRUE), 3), "\n")
+  print(round(Q3, 3))
+}
+```
+
+# SECTION B2. IRT - MONOTONICITY (MOKKEN SCALING, Hi COEFFICIENTS)
+```{r}
+{
+  monotonicity_result <- mokken::check.monotonicity(score_mat)
+  monotonicity_summary <- as.data.frame(summary(monotonicity_result))
+  print(monotonicity_summary)
+  
+}
+```
+
+
+#RQ1c
+# SECTION C. CRITERION-RELATED VALIDITY - FCI vs FMCE
+```{r}
+{
+  fci_item <- dat$fci_response[, setdiff(names(dat$fci_response), id_col), drop = FALSE]
+  fci_score_mat <- score_binary(fci_item, key)
+  fci_score <- rowSums(fci_score_mat, na.rm = TRUE)
+
+  fmce_item <- dat$fmce_response[, setdiff(names(dat$fmce_response), id_col), drop = FALSE]
+  fmce_key <- if (nrow(dat$fmce_key) == 1) {
+    as.character(unlist(dat$fmce_key[1, setdiff(names(dat$fmce_key), id_col)]))
+  } else {
+    as.character(dat$fmce_key[[2]])
+  }
+  fmce_score_mat <- score_binary(fmce_item, fmce_key)
+  fmce_score <- rowSums(fmce_score_mat, na.rm = TRUE)
+
+  n_combined <- min(length(fci_score), length(fmce_score))
+  combined <- data.frame(FCI_Score = fci_score[1:n_combined], FMCE_Score = fmce_score[1:n_combined])
+
+  combined_normal <- shapiro.test(combined$FCI_Score)$p.value > 0.05 &
+    shapiro.test(combined$FMCE_Score)$p.value > 0.05
+  correlation_method <- ifelse(combined_normal, "pearson", "spearman")
+  correlation_result <- cor.test(combined$FCI_Score, combined$FMCE_Score, method = correlation_method)
+
+  print(correlation_result)
+
+  # Scatterplot (shown in the Plots pane)
+  print(
+    ggplot2::ggplot(combined, ggplot2::aes(x = FCI_Score, y = FMCE_Score)) +
+      ggplot2::geom_point(alpha = 0.6) +
+      ggplot2::geom_smooth(method = "lm", se = TRUE, color = "blue") +
+      ggplot2::labs(title = "FCI vs FMCE Scores (Concurrent Validity)",
+                     x = "FCI Score", y = "FMCE Score") +
+      ggplot2::theme_minimal()
+  )
+}
+```
+
+
+#Filter Outlier
+```{r}
+{
+  fci_item <- dat$fci_response[, setdiff(names(dat$fci_response), id_col), drop = FALSE]
+  fci_score_mat <- score_binary(fci_item, key)
+  fci_score <- rowSums(fci_score_mat, na.rm = TRUE)
+
+  fmce_item <- dat$fmce_response[, setdiff(names(dat$fmce_response), id_col), drop = FALSE]
+  fmce_key <- if (nrow(dat$fmce_key) == 1) {
+    as.character(unlist(dat$fmce_key[1, setdiff(names(dat$fmce_key), id_col)]))
+  } else {
+    as.character(dat$fmce_key[[2]])
+  }
+  fmce_score_mat <- score_binary(fmce_item, fmce_key)
+  fmce_score <- rowSums(fmce_score_mat, na.rm = TRUE)
+
+  n_combined <- min(length(fci_score), length(fmce_score))
+  combined <- data.frame(FCI_Score = fci_score[1:n_combined], FMCE_Score = fmce_score[1:n_combined])
+
+  # ------------------------------------------------------------------
+  # FILTER OUTLIER (sebelum uji normalitas & korelasi validitas konkuren)
+  # Metode: Mahalanobis distance bivariat (FCI x FMCE), lebih tepat utk
+  # analisis korelasi dibanding IQR per-variabel, karena outlier yang
+  # merusak korelasi adalah outlier pada PASANGAN skor, bukan sekadar
+  # skor ekstrem di salah satu variabel saja.
+  # Ambang: chi-square df=2, alpha=.001 (konservatif -- hanya buang
+  # outlier yang benar-benar ekstrem). Ganti p_cut kalau perlu lebih
+  # ketat/longgar (mis. .01 atau .05).
+  # ------------------------------------------------------------------
+
+  p_cut <- 0.001
+  mdist <- mahalanobis(combined[, c("FCI_Score", "FMCE_Score")],
+                        center = colMeans(combined[, c("FCI_Score", "FMCE_Score")]),
+                        cov    = cov(combined[, c("FCI_Score", "FMCE_Score")]))
+  mdist_cut <- qchisq(1 - p_cut, df = 2)
+  is_outlier <- mdist > mdist_cut
+
+  n_before <- nrow(combined)
+  combined_raw <- combined                     # simpan versi sebelum filter (untuk audit/lampiran)
+  combined <- combined[!is_outlier, , drop = FALSE]
+  n_after <- nrow(combined)
+
+  cat(sprintf("Filter outlier (Mahalanobis, df=2, p<%.3f): %d dari %d responden dibuang (%.1f%%)\n",
+              p_cut, n_before - n_after, n_before, 100 * (n_before - n_after) / n_before))
+  if (n_before - n_after > 0) {
+    print(combined_raw[is_outlier, ])
+  }
+  # ------------------------------------------------------------------
+
+  combined_normal <- shapiro.test(combined$FCI_Score)$p.value > 0.05 &
+    shapiro.test(combined$FMCE_Score)$p.value > 0.05
+  correlation_method <- ifelse(combined_normal, "pearson", "spearman")
+  correlation_result <- cor.test(combined$FCI_Score, combined$FMCE_Score, method = correlation_method)
+  print(correlation_result)
+
+  # Scatterplot (shown in the Plots pane) -- data yang sudah difilter outlier
+  print(
+    ggplot2::ggplot(combined, ggplot2::aes(x = FCI_Score, y = FMCE_Score)) +
+      ggplot2::geom_point(alpha = 0.6) +
+      ggplot2::geom_smooth(method = "lm", se = TRUE, color = "blue") +
+      ggplot2::labs(title = "FCI vs FMCE Scores (Concurrent Validity)",
+                     subtitle = sprintf("n = %d (setelah %d outlier dibuang)", n_after, n_before - n_after),
+                     x = "FCI Score", y = "FMCE Score") +
+      ggplot2::theme_minimal()
+  )
+}
+```
+#Rq1d
+# SECTION A2. RQ1d - VALIDITAS PEMETAAN Q-MATRIX (Aiken's V)
+```{r}
+# ============================================================
+# SECTION A2. RQ1d - VALIDITAS PEMETAAN Q-MATRIX (Aiken's V)
+# ============================================================
+{
+  qm_dat <- dat$expertQM   
+
+  validator_cols <- setdiff(names(qm_dat), c("Nomor Item", "Opsi"))
+  lo <- CONFIG_aiken_lo <- 1
+  hi <- CONFIG_aiken_hi <- 4
+  c_cat <- hi - lo
+
+  # Tandai jenis baris: opsi KUNCI (Penguasaan Konsep) vs opsi DISTRAKTOR (Miskonsepsi)
+  # -- memakai `key` yang sudah dibaca dari Sheet2 di awal skrip gabungan
+  qm_dat$Jenis_Baris <- mapply(function(item_no, opsi) {
+    if (toupper(trimws(opsi)) == toupper(trimws(key[item_no]))) {
+      "Penguasaan Konsep"
+    } else {
+      "Miskonsepsi"
+    }
+  }, qm_dat$`Nomor Item`, qm_dat$Opsi)
+
+  aiken_qmatrix <- do.call(rbind, lapply(seq_len(nrow(qm_dat)), function(i) {
+    r  <- as.numeric(qm_dat[i, validator_cols]); r <- r[!is.na(r)]
+    ni <- length(r)
+    V  <- sum(r - lo) / (ni * c_cat)
+    se <- sqrt((V * (1 - V)) / (ni * c_cat))
+    z  <- qnorm(0.975)
+    data.frame(
+      Item = qm_dat$`Nomor Item`[i],
+      Opsi = qm_dat$Opsi[i],
+      Jenis_Baris = qm_dat$Jenis_Baris[i],
+      n_rater = ni,
+      Aiken_V = round(V, 3),
+      Lower_CI = round(max(0, V - z * se), 3),
+      Upper_CI = round(min(1, V + z * se), 3)
+    )
+  }))
+
+  print(aiken_qmatrix)
+
+  # Ringkasan terpisah per jenis baris (Penguasaan Konsep vs Miskonsepsi) --
+  # dua konstruk berbeda meski dihitung dengan Aiken's V yang identik
+  ringkasan_jenis_qmatrix <- aiken_qmatrix %>%
+    group_by(Jenis_Baris) %>%
+    summarise(
+      n_baris = n(),
+      Aiken_V_ratarata = round(mean(Aiken_V), 3),
+      Aiken_V_min = round(min(Aiken_V), 3),
+      Aiken_V_maks = round(max(Aiken_V), 3),
+      .groups = "drop"
+    )
+
+  cat("\n=== RINGKASAN AIKEN'S V RQ1d, PER JENIS BARIS ===\n")
+  print(ringkasan_jenis_qmatrix)
+
+  aiken_v_qmatrix_overall <- round(mean(aiken_qmatrix$Aiken_V), 3)
+  cat("\nOverall Aiken's V (RQ1d, seluruh baris):", aiken_v_qmatrix_overall, "\n")
+}
+```
+#Export ke Excel
+```{r}
+library(writexl)
+
+write_xlsx(aiken_qmatrix, path = "Aiken_V_Qmatrix.xlsx")
+```
+
+
+# SECTION A2b. RQ1d - LAWSHE'S CVR (pelengkap Aiken's V)
+```{r}
+# ============================================================
+# SECTION A2b. RQ1d - LAWSHE'S CVR (pelengkap Aiken's V)
+# ============================================================
+{
+  qm_dat <- dat$expertQM   
+  validator_cols <- setdiff(names(qm_dat), c("Nomor Item", "Opsi"))
+  cutoff <- 3   # standalone test; di skrip gabungan ganti jadi: CONFIG$essential_cutoff
+
+  qm_dat$Jenis_Baris <- mapply(function(item_no, opsi) {
+    if (toupper(trimws(opsi)) == toupper(trimws(key[item_no]))) {
+      "Penguasaan Konsep"
+    } else {
+      "Miskonsepsi"
+    }
+  }, qm_dat$`Nomor Item`, qm_dat$Opsi)
+
+  cvr_qmatrix <- do.call(rbind, lapply(seq_len(nrow(qm_dat)), function(i) {
+    r  <- as.numeric(qm_dat[i, validator_cols]); r <- r[!is.na(r)]
+    Nn <- length(r)
+    ne <- sum(r >= cutoff, na.rm = TRUE)
+    data.frame(
+      Item = qm_dat$`Nomor Item`[i],
+      Opsi = qm_dat$Opsi[i],
+      Jenis_Baris = qm_dat$Jenis_Baris[i],
+      n_rater = Nn,
+      n_essential = ne,
+      CVR = round((ne - Nn / 2) / (Nn / 2), 3)
+    )
+  }))
+
+  print(cvr_qmatrix)
+
+  CVR_KRITIS_N6 <- 0.99
+
+  cvr_qmatrix <- cvr_qmatrix %>%
+    mutate(Status_CVR = ifelse(CVR >= CVR_KRITIS_N6, "Valid", "Perlu Ditinjau"))
+
+    n_valid_cvr <- sum(cvr_qmatrix$Status_CVR == "Valid")
+  n_total_cvr <- nrow(cvr_qmatrix)
+  cat(sprintf("Baris valid (CVR >= %.2f): %d dari %d (%.1f%%)\n\n",
+              CVR_KRITIS_N6, n_valid_cvr, n_total_cvr, 100*n_valid_cvr/n_total_cvr))
+
+  ringkasan_cvr_jenis <- cvr_qmatrix %>%
+    group_by(Jenis_Baris) %>%
+    summarise(
+      n_baris = n(),
+      n_valid = sum(Status_CVR == "Valid"),
+      persen_valid = round(100 * n_valid / n(), 1),
+      CVR_ratarata = round(mean(CVR), 3),
+      CVR_min = round(min(CVR), 3),
+      .groups = "drop"
+    )
+
+  cat("=== RINGKASAN CVR RQ1d, PER JENIS BARIS (ambang Ayre & Scally n=6) ===\n")
+  print(ringkasan_cvr_jenis)
+
+  cvr_qmatrix_overall <- round(mean(cvr_qmatrix$CVR), 3)
+  cat("\nOverall CVR (RQ1d, seluruh baris):", cvr_qmatrix_overall, "\n")
+  cat("Ambang kritis yang dipakai: CVR >=", CVR_KRITIS_N6,
+      "(Ayre & Scally, 2014, untuk panel <=7 pakar -- seluruh pakar harus\n")
+  cat("menilai >= cutoff supaya baris dinyatakan valid).\n")
+}
+```
+
+
+```{r}
+
+write_xlsx(ringkasan_cvr_jenis, path = "Aiken_CVR_Qmatrix.xlsx")
+```
+
+
+
+
+#RQ1e
+#UJI STRUKTUR EMPIRIK DENGAN MMA
+```{r}
+#Packages
+library(readxl)
+library(dplyr)
+library(igraph)
+library(qgraph)
+
+set.seed(1)
+
+FILE_RESPONS <- "DATA UJI VALID_RELIABEL_DISATUKAN.xlsx"
+AMBANG_PREVALENSI <- 0.05   # opsi dipilih < 5% responden -> dikeluarkan (korelasi tidak stabil)
+
+# ---- 1. Baca data respons mentah -------------------------------------------------
+data_respons <- read_excel(FILE_RESPONS, sheet = "Sheet1")
+data_kunci   <- read_excel(FILE_RESPONS, sheet = "Sheet2")
+
+item_cols <- paste0("Q", 1:30)
+kunci_jawaban <- as.character(unlist(data_kunci[1, item_cols]))
+
+cat("Jumlah responden:", nrow(data_respons), "\n")
+cat("Jumlah item:", length(item_cols), "\n\n")
+
+# ---- 2. Bangun indikator biner untuk TIAP OPSI SALAH -----------------------------
+opsi_semua <- c("A", "B", "C", "D", "E")
+
+daftar_indikator <- list()
+for (i in seq_along(item_cols)) {
+  item_nm <- item_cols[i]
+  kunci_i <- kunci_jawaban[i]
+  for (opsi in opsi_semua) {
+    if (opsi == kunci_i) next   # lewati opsi kunci -- MMA fokus pada pola SALAH
+    nama_var <- paste0(i, "_", opsi)
+    daftar_indikator[[nama_var]] <- as.integer(data_respons[[item_nm]] == opsi)
+  }
+}
+
+matriks_indikator <- as.data.frame(daftar_indikator)
+cat("Jumlah indikator opsi-salah (sebelum penyaringan prevalensi):", ncol(matriks_indikator), "\n")
+
+# ---- 3. Saring indikator dengan prevalensi terlalu rendah ------------------------
+prevalensi <- colMeans(matriks_indikator)
+indikator_dipakai <- names(prevalensi)[prevalensi >= AMBANG_PREVALENSI]
+matriks_indikator <- matriks_indikator[, indikator_dipakai]
+
+cat("Jumlah indikator setelah penyaringan (prevalensi >=", AMBANG_PREVALENSI, "):",
+    ncol(matriks_indikator), "\n\n")
+
+# ---- 4. Matriks korelasi phi antar-indikator opsi-salah --------------------------
+# Untuk data biner, korelasi Pearson pada 0/1 SAMA DENGAN koefisien phi
+matriks_phi <- cor(matriks_indikator, use = "pairwise.complete.obs")
+
+cat("=== RINGKASAN MATRIKS KORELASI PHI ===\n")
+cat("Dimensi matriks:", nrow(matriks_phi), "x", ncol(matriks_phi), "\n")
+cat("Korelasi phi rata-rata (off-diagonal):",
+    round(mean(matriks_phi[upper.tri(matriks_phi)]), 3), "\n")
+cat("Korelasi phi maksimum (off-diagonal):",
+    round(max(matriks_phi[upper.tri(matriks_phi)]), 3), "\n\n")
+
+# ---- 5. Bangun jaringan dari matriks korelasi -------------------------------------
+# Hanya pertahankan edge dengan |phi| melebihi ambang tertentu, supaya jaringan
+# tidak terlalu padat (semua node saling terhubung lemah)
+AMBANG_EDGE <- 0.10
+
+matriks_edge <- matriks_phi
+diag(matriks_edge) <- 0
+matriks_edge[abs(matriks_edge) < AMBANG_EDGE] <- 0
+
+graph_obj <- graph_from_adjacency_matrix(matriks_edge, mode = "undirected",
+                                          weighted = TRUE, diag = FALSE)
+# Buang node yang jadi terisolasi setelah thresholding
+graph_obj <- delete_vertices(graph_obj, which(degree(graph_obj) == 0))
+
+cat("Jumlah node dalam jaringan (setelah buang node terisolasi):", vcount(graph_obj), "\n")
+cat("Jumlah edge dalam jaringan:", ecount(graph_obj), "\n\n")
+
+# ---- 6. Deteksi komunitas: WALKTRAP dan LOUVAIN (dibandingkan) -------------------
+# Bobot edge negatif tidak didukung algoritma community detection standar,
+# jadi gunakan nilai absolut sebagai bobot kedekatan
+E(graph_obj)$weight_abs <- abs(E(graph_obj)$weight)
+
+komunitas_walktrap <- cluster_walktrap(graph_obj, weights = E(graph_obj)$weight_abs)
+komunitas_louvain  <- cluster_louvain(graph_obj, weights = E(graph_obj)$weight_abs)
+
+cat("=== HASIL DETEKSI KOMUNITAS ===\n")
+cat("Walktrap - jumlah komunitas:", length(komunitas_walktrap), "\n")
+cat("Walktrap - modularity:", round(modularity(komunitas_walktrap), 3), "\n\n")
+cat("Louvain  - jumlah komunitas:", length(komunitas_louvain), "\n")
+cat("Louvain  - modularity:", round(modularity(komunitas_louvain), 3), "\n\n")
+
+tabel_keanggotaan <- data.frame(
+  Indikator = V(graph_obj)$name,
+  Komunitas_Walktrap = membership(komunitas_walktrap),
+  Komunitas_Louvain  = membership(komunitas_louvain)
+) %>% arrange(Komunitas_Louvain)
+
+cat("=== KEANGGOTAAN KOMUNITAS (metode dengan modularity lebih tinggi jadi acuan utama) ===\n")
+print(tabel_keanggotaan)
+cat("\n")
+
+metode_terbaik <- if (modularity(komunitas_louvain) >= modularity(komunitas_walktrap)) "Louvain" else "Walktrap"
+cat(sprintf("Metode dengan modularity lebih tinggi: %s -- gunakan ini sebagai acuan utama\n", metode_terbaik))
+cat("interpretasi komunitas empiris (dicocokkan manual ke taksonomi miskonsepsi\n")
+cat("teoritis dari Q-matrix/Pemetaan_Distraktor_FCI.docx).\n\n")
+
+```
+
+# ---- 7. Visualisasi jaringan dengan qgraph
+```{r,fig.width=10, fig.height=7}
+# ---- 7. Visualisasi jaringan dengan qgraph ---------------------------------------
+warna_komunitas <- if (metode_terbaik == "Louvain") membership(komunitas_louvain) else membership(komunitas_walktrap)
+
+qgraph(matriks_edge[V(graph_obj)$name, V(graph_obj)$name],
+       groups = as.factor(warna_komunitas),
+       layout = "spring",
+       labels = gsub("^X", "", gsub("_", "", V(graph_obj)$name)),  # "X17_C" -> "17C"
+       label.cex = 0.9,
+       vsize = 5,
+       title = paste0("Jaringan Pola Opsi-Salah FCI (MMA) -- Komunitas: ", metode_terbaik),
+       legend = TRUE, legend.cex = 0.4)
+
+```
+
+#Simpan hasil
+```{r}
+# ---- 8. Simpan hasil ---------------------------------------------------------------
+write.csv(tabel_keanggotaan, "hasil_rq1e_keanggotaan_komunitas.csv", row.names = FALSE)
+write.csv(as.data.frame(matriks_phi), "hasil_rq1e_matriks_phi.csv", row.names = TRUE)
+
+cat("Selesai. File tersimpan: hasil_rq1e_keanggotaan_komunitas.csv,\n")
+cat("hasil_rq1e_matriks_phi.csv\n")
+cat("Jaringan sudah tampil langsung di panel plot / chunk output di atas.\n")
+```
+
+#Evaluasi Temuan
+# SECTION G. EVALUASI KOMUNITAS EMPIRIS (MMA) vs PEMETAAN TEORITIS (Q-MATRIX)
+```{r}
+# =============================================================================
+# SECTION G. EVALUASI KOMUNITAS EMPIRIS (MMA) vs PEMETAAN TEORITIS (Q-MATRIX)
+# =============================================================================
+# Membandingkan komunitas yang terdeteksi MMA secara empiris dengan kelompok
+# taksonomi teoritis dari Q-matrix (Kinematika, Impetus, Gaya Aktif, Pasangan
+# Aksi/Reaksi, Penggabungan Pengaruh, Pengaruh Lain).
+# =============================================================================
+
+library(dplyr)
+library(conflicted)
+conflicted::conflict_prefer("select", "dplyr")
+conflicted::conflict_prefer("filter", "dplyr")
+conflicted::conflict_prefer("group_by", "dplyr")
+conflicted::conflict_prefer("summarise", "dplyr")
+
+FILE_QMATRIX <- "Q_Matrix_Pemetaan_Distraktor.xlsx"
+SHEET_QMATRIX <- "Q-Matrix"
+
+# ---- 1. Kode -> Kelompok taksonomi (FINAL CONFIRMED, M1-M35, 6 kelompok) --------
+kode_ke_kelompok <- c(
+  # Kinematika (M1-M4)
+  M1="Kinematika", M2="Kinematika", M3="Kinematika", M4="Kinematika",
+  # Impetus (M5-M9)
+  M5="Impetus", M6="Impetus", M7="Impetus", M8="Impetus", M9="Impetus",
+  # Gaya Aktif (M10-M16)
+  M10="Gaya Aktif", M11="Gaya Aktif", M12="Gaya Aktif", M13="Gaya Aktif",
+  M14="Gaya Aktif", M15="Gaya Aktif", M16="Gaya Aktif",
+  # Pasangan Aksi/Reaksi (M17-M19)
+  M17="Pasangan Aksi-Reaksi", M18="Pasangan Aksi-Reaksi", M19="Pasangan Aksi-Reaksi",
+  # Penggabungan Pengaruh (M20-M22)
+  M20="Penggabungan Pengaruh", M21="Penggabungan Pengaruh", M22="Penggabungan Pengaruh",
+  # Pengaruh Lain (M23-M35)
+  M23="Pengaruh Lain", M24="Pengaruh Lain", M25="Pengaruh Lain", M26="Pengaruh Lain",
+  M27="Pengaruh Lain", M28="Pengaruh Lain", M29="Pengaruh Lain", M30="Pengaruh Lain",
+  M31="Pengaruh Lain", M32="Pengaruh Lain", M33="Pengaruh Lain", M34="Pengaruh Lain",
+  M35="Pengaruh Lain"
+)
+
+# ---- 2. Baca Q-matrix, bangun lookup (item, opsi) -> kelompok teoritis ----------
+q_matrix <- as.data.frame(read_excel(FILE_QMATRIX, sheet = SHEET_QMATRIX))
+
+q_lookup_kelompok <- list()
+for (r in seq_len(nrow(q_matrix))) {
+  kode_teks <- q_matrix$Kode_Miskonsepsi[r]
+  if (is.na(kode_teks) || trimws(kode_teks) == "") next
+  kode_pertama <- trimws(strsplit(kode_teks, ";")[[1]])[1]   # ambil kode pertama jika gabungan
+  key <- paste0(q_matrix$Item[r], "_", q_matrix$Opsi[r])
+  q_lookup_kelompok[[key]] <- kode_ke_kelompok[[kode_pertama]]
+}
+
+# ---- 3. Cocokkan kelompok teoritis untuk tiap node di jaringan MMA --------------
+nama_node <- V(graph_obj)$name   # format "X1_A", "X2_C", dst. (R menambahkan prefiks "X")
+nama_node_bersih <- gsub("^X", "", nama_node)   # "X1_A" -> "1_A", sesuai kunci Q-matrix
+
+kelompok_teoritis_raw <- sapply(nama_node_bersih, function(nm) {
+  hasil <- q_lookup_kelompok[[nm]]
+  if (is.null(hasil)) NA_character_ else hasil
+})
+
+n_tidak_terpetakan <- sum(is.na(kelompok_teoritis_raw))
+if (n_tidak_terpetakan > 0) {
+  cat("PERINGATAN:", n_tidak_terpetakan, "node tidak ditemukan pemetaannya di Q-matrix\n")
+  cat("(kemungkinan indeks item pada jaringan tidak sejajar dengan kolom 'Item' Q-matrix\n")
+  cat("-- periksa apakah urutan 30 item pada dataset sama dengan urutan Q-matrix).\n\n")
+}
+
+# ---- 4. Cross-tabulation: komunitas empiris vs kelompok teoritis ----------------
+kelompok_empiris <- as.integer(warna_komunitas)   # dari Section F (Louvain/Walktrap terbaik)
+
+tabel_silang <- table(
+  Kelompok_Teoritis = kelompok_teoritis_raw,
+  Komunitas_Empiris = kelompok_empiris,
+  useNA = "ifany"
+)
+
+cat("=== CROSS-TABULATION: Kelompok Teoritis (Q-matrix) x Komunitas Empiris (MMA) ===\n")
+print(tabel_silang)
+cat("\n")
+
+# Kelompok teoritis dominan per komunitas empiris (untuk interpretasi cepat)
+df_silang <- as.data.frame(tabel_silang) %>% filter(!is.na(Kelompok_Teoritis))
+
+total_per_komunitas <- df_silang %>%
+  group_by(Komunitas_Empiris) %>%
+  summarise(Total = sum(Freq), .groups = "drop")
+
+ringkasan_dominan <- df_silang %>%
+  group_by(Komunitas_Empiris) %>%
+  slice_max(Freq, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  left_join(total_per_komunitas, by = "Komunitas_Empiris") %>%
+  mutate(Persentase_Dominan = round(100 * Freq / Total, 1)) %>%
+  dplyr::select(Komunitas_Empiris, Kelompok_Teoritis_Dominan = Kelompok_Teoritis, Freq, Persentase_Dominan)
+
+cat("=== KELOMPOK TEORITIS DOMINAN PER KOMUNITAS EMPIRIS ===\n")
+print(ringkasan_dominan)
+cat("\n")
+
+# ---- 5. Adjusted Rand Index & Normalized Mutual Information --------------------
+# Hanya hitung untuk node yang punya pemetaan teoritis (buang NA)
+idx_valid <- !is.na(kelompok_teoritis_raw)
+teoritis_valid <- as.integer(as.factor(kelompok_teoritis_raw[idx_valid]))
+empiris_valid  <- kelompok_empiris[idx_valid]
+
+ari <- igraph::compare(teoritis_valid, empiris_valid, method = "adjusted.rand")
+nmi <- igraph::compare(teoritis_valid, empiris_valid, method = "nmi")
+
+cat("=== KESEPAKATAN STRUKTUR EMPIRIS vs TEORITIS ===\n")
+cat(sprintf("Adjusted Rand Index (ARI): %.3f\n", ari))
+cat(sprintf("Normalized Mutual Information (NMI): %.3f\n\n", nmi))
+cat("Interpretasi: ARI/NMI mendekati 1 = struktur empiris sangat sejalan dengan\n")
+cat("taksonomi teoritis. Mendekati 0 = tidak lebih baik dari pengelompokan acak.\n\n")
+
+# ---- 6. Visualisasi side-by-side: kelompok teoritis vs komunitas empiris -------
+# (REVISI) Warna node ditetapkan eksplisit, node berwarna gelap (biru) diberi
+# label PUTIH, dan legenda digambar di panel tersendiri dengan jarak antar
+# grafik sehingga teks legenda (mis. "Penggabungan Pengaruh") tidak terpotong.
+
+mat_plot <- matriks_edge[V(graph_obj)$name, V(graph_obj)$name]
+
+# Layout node yang SAMA dipakai di kedua plot supaya bisa dibandingkan visual
+layout_bersama <- qgraph(mat_plot, layout = "spring", DoNotPlot = TRUE)$layout
+
+label_node <- gsub("^X", "", gsub("_", "", V(graph_obj)$name))
+
+# -- 6a. Palet warna ------------------------------------------------------------
+BIRU <- "#0A1FC9"   # biru tua untuk "Pengaruh Lain" dan komunitas 5
+
+warna_teoritis <- c(
+  "Gaya Aktif"            = "#E31A1C",
+  "Impetus"               = "#FFE135",
+  "Kinematika"            = "#66CC33",
+  "Pasangan Aksi-Reaksi"  = "#7FE5F0",
+  "Pengaruh Lain"         = BIRU,
+  "Penggabungan Pengaruh" = "#E040E0",
+  "Tidak terpetakan"      = "grey75"
+)
+
+kel_teoritis_plot <- ifelse(is.na(kelompok_teoritis_raw), "Tidak terpetakan",
+                            kelompok_teoritis_raw)
+fill_teoritis <- unname(warna_teoritis[kel_teoritis_plot])
+fill_teoritis[is.na(fill_teoritis)] <- "grey75"   # jaga-jaga jika ada nama kelompok lain
+
+warna_empiris_dasar <- c("#E31A1C", "#FFE135", "#66CC33", "#7FE5F0", BIRU, "#E040E0")
+n_komunitas <- max(kelompok_empiris)
+if (n_komunitas > length(warna_empiris_dasar)) {
+  warna_empiris_dasar <- c(warna_empiris_dasar,
+                           grDevices::hcl.colors(n_komunitas - length(warna_empiris_dasar), "Dark 3"))
+}
+fill_empiris <- warna_empiris_dasar[kelompok_empiris]
+
+# Label putih untuk node berwarna gelap (biru), hitam untuk node berwarna terang
+warna_label <- function(fill) {
+  rgb_mat <- grDevices::col2rgb(fill)
+  luminans <- 0.299 * rgb_mat[1, ] + 0.587 * rgb_mat[2, ] + 0.114 * rgb_mat[3, ]
+  ifelse(luminans < 120, "white", "black")
+}
+
+# Hanya tampilkan kategori yang benar-benar muncul di legenda
+kel_legenda_teoritis <- names(warna_teoritis)[names(warna_teoritis) %in% kel_teoritis_plot]
+kom_legenda_empiris  <- sort(unique(kelompok_empiris))
+
+# -- 6b. Fungsi penggambar (dipakai untuk layar dan file PNG) ---------------------
+gambar_berdampingan <- function() {
+  # Panel: [jaringan teoritis | legenda | spasi | jaringan empiris | legenda]
+  layout(matrix(1:5, nrow = 1), widths = c(4, 1.9, 0.4, 4, 0.8))
+
+  # Panel 1 - Jaringan teoritis
+  qgraph(mat_plot,
+         layout       = layout_bersama,
+         color        = fill_teoritis,
+         labels       = label_node,
+         label.color  = warna_label(fill_teoritis),
+         label.cex    = 0.7,
+         label.scale  = FALSE,
+         vsize        = 6.5,
+         border.color = "black",
+         legend       = FALSE,
+         title        = "Kelompok Teoritis (Q-matrix)",
+         title.cex    = 1.2,
+         mar          = c(3, 3, 5, 3))
+
+  # Panel 2 - Legenda teoritis
+  par(mar = c(0, 0, 0, 0))
+  plot.new()
+  legend("left",
+         legend    = kel_legenda_teoritis,
+         pch       = 21,
+         pt.bg     = warna_teoritis[kel_legenda_teoritis],
+         col       = "black",
+         pt.cex    = 2,
+         cex       = 1,
+         y.intersp = 1.5,
+         bty       = "n",
+         xpd       = NA)
+
+  # Panel 3 - Spasi kosong antar grafik
+  plot.new()
+
+  # Panel 4 - Jaringan empiris
+  qgraph(mat_plot,
+         layout       = layout_bersama,
+         color        = fill_empiris,
+         labels       = label_node,
+         label.color  = warna_label(fill_empiris),
+         label.cex    = 0.7,
+         label.scale  = FALSE,
+         vsize        = 6.5,
+         border.color = "black",
+         legend       = FALSE,
+         title        = paste0("Komunitas Empiris (MMA, ", metode_terbaik, ")"),
+         title.cex    = 1.2,
+         mar          = c(3, 3, 5, 3))
+
+  # Panel 5 - Legenda empiris
+  par(mar = c(0, 0, 0, 0))
+  plot.new()
+  legend("left",
+         legend    = paste("Komunitas", kom_legenda_empiris),
+         pch       = 21,
+         pt.bg     = warna_empiris_dasar[kom_legenda_empiris],
+         col       = "black",
+         pt.cex    = 2,
+         cex       = 1,
+         y.intersp = 1.5,
+         bty       = "n",
+         xpd       = NA)
+
+  layout(1)   # kembalikan layout default
+  par(mar = c(5.1, 4.1, 4.1, 2.1))
+}
+
+# -- 6c. Tampilkan di layar dan simpan resolusi tinggi ----------------------------
+gambar_berdampingan()
+
+png("hasil_rq1e_jaringan_teoritis_vs_empiris.png",
+    width = 5200, height = 2300, res = 300)
+gambar_berdampingan()
+dev.off()
+
+# ---- 7. Simpan hasil tambahan ------------------------------------------------------
+write.csv(as.data.frame(tabel_silang), "hasil_rq1e_crosstab_teoritis_vs_empiris.csv", row.names = FALSE)
+write.csv(ringkasan_dominan, "hasil_rq1e_kelompok_dominan.csv", row.names = FALSE)
+
+cat("Selesai. File tambahan tersimpan: hasil_rq1e_crosstab_teoritis_vs_empiris.csv,\n")
+cat("hasil_rq1e_kelompok_dominan.csv, hasil_rq1e_jaringan_teoritis_vs_empiris.png\n")
+```
+
+
+#SIMPAN TERPISAH per plot
+```{r}
+# ---- 6. Visualisasi: TAMPIL di RStudio + SIMPAN terpisah per plot -------------
+# (REVISI) Warna node eksplisit, node biru berlabel PUTIH, legenda di panel
+# tersendiri (tidak terpotong), dan ukuran bola diatur dari SATU tempat.
+
+# -- 6a. PENGATURAN UTAMA (ubah di sini saja) ------------------------------------
+UKURAN_BOLA   <- 5      # ukuran bola (vsize). Naikkan/turunkan sesuai kepadatan jaringan
+UKURAN_LABEL  <- 0.6   # ukuran teks di dalam bola
+UKURAN_LEGEND <- 1.1    # ukuran teks legenda
+LEBAR_LEGEND  <- 1.6    # lebar panel legenda relatif terhadap jaringan (jaringan = 4)
+FILE_LEBAR    <- 8     # lebar file PNG (inci)
+FILE_TINGGI   <- 18     # tinggi file PNG (inci)
+
+mat_plot <- matriks_edge[V(graph_obj)$name, V(graph_obj)$name]
+
+layout_bersama <- qgraph(mat_plot, layout = "spring", DoNotPlot = TRUE)$layout
+
+label_bersih <- gsub("^X", "", gsub("_", "", V(graph_obj)$name))
+
+# -- 6b. Palet warna -------------------------------------------------------------
+BIRU <- "#0A1FC9"
+
+warna_teoritis <- c(
+  "Gaya Aktif"            = "#E31A1C",
+  "Impetus"               = "#FFE135",
+  "Kinematika"            = "#66CC33",
+  "Pasangan Aksi-Reaksi"  = "#7FE5F0",
+  "Pengaruh Lain"         = BIRU,
+  "Penggabungan Pengaruh" = "#E040E0",
+  "Tidak terpetakan"      = "grey75"
+)
+
+kel_teoritis_plot <- ifelse(is.na(kelompok_teoritis_raw), "Tidak terpetakan",
+                            kelompok_teoritis_raw)
+fill_teoritis <- unname(warna_teoritis[kel_teoritis_plot])
+fill_teoritis[is.na(fill_teoritis)] <- "grey75"
+
+warna_empiris_dasar <- c("#E31A1C", "#FFE135", "#66CC33", "#7FE5F0", BIRU, "#E040E0")
+n_komunitas <- max(kelompok_empiris)
+if (n_komunitas > length(warna_empiris_dasar)) {
+  warna_empiris_dasar <- c(warna_empiris_dasar,
+                           grDevices::hcl.colors(n_komunitas - length(warna_empiris_dasar), "Dark 3"))
+}
+fill_empiris <- warna_empiris_dasar[kelompok_empiris]
+
+# Label putih untuk bola gelap (biru), hitam untuk bola terang
+warna_label <- function(fill) {
+  rgb_mat <- grDevices::col2rgb(fill)
+  luminans <- 0.299 * rgb_mat[1, ] + 0.587 * rgb_mat[2, ] + 0.114 * rgb_mat[3, ]
+  ifelse(luminans < 120, "white", "black")
+}
+
+# Isi legenda (hanya kategori yang muncul)
+leg_teoritis_teks  <- names(warna_teoritis)[names(warna_teoritis) %in% kel_teoritis_plot]
+leg_teoritis_warna <- unname(warna_teoritis[leg_teoritis_teks])
+
+kom_ada            <- sort(unique(kelompok_empiris))
+leg_empiris_teks   <- paste("Komunitas", kom_ada)
+leg_empiris_warna  <- warna_empiris_dasar[kom_ada]
+
+# -- 6c. Fungsi penggambar satu plot (jaringan + panel legenda) ----------------
+gambar_jaringan <- function(fill, judul, leg_teks, leg_warna) {
+  layout(matrix(1:2, nrow = 1), widths = c(4, LEBAR_LEGEND))
+
+  qgraph(mat_plot,
+         layout       = layout_bersama,
+         color        = fill,
+         labels       = label_bersih,
+         label.color  = warna_label(fill),
+         label.cex    = UKURAN_LABEL,
+         label.scale  = FALSE,
+         vsize        = UKURAN_BOLA,
+         border.color = "black",
+         legend       = FALSE,
+         title        = judul,
+         title.cex    = 1.2,
+         mar          = c(3, 3, 5, 3))
+
+  par(mar = c(0, 0, 0, 0))
+  plot.new()
+  legend("left",
+         legend    = leg_teks,
+         pch       = 21,
+         pt.bg     = leg_warna,
+         col       = "black",
+         pt.cex    = 2,
+         cex       = UKURAN_LEGEND,
+         y.intersp = 1.5,
+         bty       = "n",
+         xpd       = NA)
+
+  layout(1)
+  par(mar = c(5.1, 4.1, 4.1, 2.1))
+}
+
+judul_teoritis <- "Kelompok Teoritis (Q-matrix)"
+judul_empiris  <- paste0("Komunitas Empiris (MMA, ", metode_terbaik, ")")
+
+# ── Plot 1: Kelompok Teoritis (Q-matrix) ──────────────────────────────
+# (a) Tampilkan di panel Plots RStudio
+gambar_jaringan(fill_teoritis, judul_teoritis, leg_teoritis_teks, leg_teoritis_warna)
+
+# (b) Simpan ke file terpisah
+png("RQ1e_kelompok_teoritis.png", width = FILE_LEBAR, height = FILE_TINGGI,
+    units = "in", res = 300)
+gambar_jaringan(fill_teoritis, judul_teoritis, leg_teoritis_teks, leg_teoritis_warna)
+dev.off()
+
+# ── Plot 2: Komunitas Empiris (MMA) ───────────────────────────────────
+# (a) Tampilkan di panel Plots RStudio
+gambar_jaringan(fill_empiris, judul_empiris, leg_empiris_teks, leg_empiris_warna)
+
+# (b) Simpan ke file terpisah
+png("RQ1e_komunitas_empiris.png", width = FILE_LEBAR, height = FILE_TINGGI,
+    units = "in", res = 300)
+gambar_jaringan(fill_empiris, judul_empiris, leg_empiris_teks, leg_empiris_warna)
+dev.off()
+
+cat("✓ Kedua plot tampil di panel Plots RStudio, dan tersimpan terpisah:\n")
+cat("  - RQ1e_kelompok_teoritis.png\n")
+cat("  - RQ1e_komunitas_empiris.png\n")
+```
+
+
+
+
+```{r}
+cat("Jumlah node per kelompok teoritis (baseline):\n")
+print(table(kelompok_teoritis_raw))
+```
+
+
+```{r}
+baseline_proporsi <- prop.table(table(kelompok_teoritis_raw))
+
+ringkasan_dominan$Baseline_Persen <- as.numeric(round(
+  100 * baseline_proporsi[ringkasan_dominan$Kelompok_Teoritis_Dominan], 1))
+ringkasan_dominan$Enrichment_Ratio <- as.numeric(round(
+  ringkasan_dominan$Persentase_Dominan / ringkasan_dominan$Baseline_Persen, 2))
+
+cat("=== KELOMPOK DOMINAN DGN KOREKSI BASELINE (ENRICHMENT) ===\n")
+print(ringkasan_dominan[order(-ringkasan_dominan$Enrichment_Ratio), ])
+```
+
+
+
+```{r}
+library(writexl)
+View(ringkasan_dominan)
+write_xlsx(ringkasan_dominan, path = "ringkasan_dominan_MMA.xlsx")
+```
+
+
+Tabel final untuk dilaporkan:
+
+Komunitas	Kelompok Dominan	% Komunitas	Baseline	Enrichment	Interpretasi
+4	Kinematika	37.5%	11%	3.41×	Sinyal struktural kuat
+5	Kinematika	25.0%	11%	2.27×	Sinyal struktural kuat
+7	Impetus	62.5%	36%	1.74×	Sinyal sedang
+6	Impetus	50.0%	36%	1.39×	Sinyal lemah-sedang
+3	Impetus	43.8%	36%	1.22×	Sinyal lemah
+2	Impetus	36.0%	36%	1.00×	Sesuai acak (tidak bermakna)
+1	Impetus	26.3%	36%	0.73×	Di bawah acak (tidak bermakna)
+
+
+```{r simpan-rds-shiny-rq1}
+# ============================================================
+# SIMPAN FILE .rds UNTUK MENU "DATA VALIDATION" CDNN-Dx (RQ1)
+# Tempel sebagai chunk TERAKHIR di file INDUK-RQ1, lalu jalankan
+# setelah seluruh chunk sebelumnya selesai.
+# Hanya objek yang ditampilkan di R Shiny yang disimpan.
+# Struktur dan nama file sama dengan yang dibaca app.R.
+# ============================================================
+
+# ---- 0. Cek data yang dipakai -------------------------------
+stopifnot(nrow(score_mat) == 483)          # RQ1 umum
+stopifnot(nrow(combined)  == 399)          # FCI vs FMCE (data berpasangan)
+
+DIR_RDS <- "rds_shiny_rq1"                 # folder keluaran, lalu salin ke folder app.R
+dir.create(DIR_RDS, showWarnings = FALSE)
+simpan <- function(obj, nama) {
+  saveRDS(obj, file.path(DIR_RDS, nama))
+  cat("✓", nama, "\n")
+}
+
+# ---- 1. RQ1a Validitas isi ----------------------------------
+simpan(list(tabel = aiken_v, overall = aiken_v_overall), "validitas_isi_aikenV.rds")
+simpan(list(tabel = cvr,     overall = cvr_overall),     "validitas_isi_cvr.rds")
+
+# ---- 2. RQ1b CTT ---------------------------------------------
+simpan(difficulty,     "ctt_difficulty.rds")
+simpan(discrimination, "ctt_discrimination.rds")
+
+# Analisis distraktor versi aman untuk aplikasi:
+# kolom Key dan huruf opsi TIDAK ditampilkan karena keduanya membuka kunci jawaban.
+# Yang disimpan hanya jumlah distraktor yang berfungsi per butir.
+ctt_distr_aman <- do.call(rbind, lapply(split(distractors, distractors$Item), function(d) {
+  ds <- d[d$Option != d$Key, ]
+  n_ok <- sum(ds$Prop_Lower_Group > ds$Prop_Upper_Group)
+  data.frame(Item = d$Item[1],
+             Jumlah_Distraktor = nrow(ds),
+             Distraktor_Berfungsi = n_ok,
+             Distraktor_Kurang_Berfungsi = nrow(ds) - n_ok)
+}))
+ctt_distr_aman <- ctt_distr_aman[order(as.integer(sub("\\D+", "", ctt_distr_aman$Item))), ]
+rownames(ctt_distr_aman) <- NULL
+simpan(ctt_distr_aman, "ctt_distractor.rds")
+
+# ---- 3. RQ1b IRT ---------------------------------------------
+simpan(list(perbandingan  = irt_comparison,
+            model_terbaik = best_model_name,
+            reliabilitas  = round(irt_reliability[1], 3),
+            mod_1pl = mod_1pl, mod_2pl = mod_2pl, mod_3pl = mod_3pl),
+       "irt_models.rds")
+
+# ---- 4. Reliabilitas -----------------------------------------
+simpan(list(ringkasan_total = alpha_result$total,
+            omega_total     = round(omega_result$omega.tot, 3),
+            item_stats      = hasil_reliabilitas),
+       "reliabilitas_fci_lengkap.rds")
+
+# ---- 5. RQ1c FCI vs FMCE (N = 399) ---------------------------
+simpan(list(korelasi  = unname(correlation_result$estimate),
+            p_value   = correlation_result$p.value,
+            metode    = correlation_method,
+            n         = nrow(combined),
+            n_outlier = n_before - n_after,
+            data      = combined),
+       "validitas_fci_fmce.rds")
+
+# ---- 6. RQ1d Validitas pemetaan Q-matrix ---------------------
+# Kolom Jenis_Baris dibuang karena baris "Penguasaan Konsep" menunjukkan opsi kunci.
+simpan(list(tabel_aiken = aiken_qmatrix[, setdiff(names(aiken_qmatrix), "Jenis_Baris")],
+            overall     = aiken_v_qmatrix_overall),
+       "qmatrix_validitas_aikenV.rds")
+simpan(list(tabel_cvr = cvr_qmatrix[, setdiff(names(cvr_qmatrix), "Jenis_Baris")],
+            overall   = cvr_qmatrix_overall),
+       "qmatrix_validitas_cvr.rds")
+
+# ---- 7. Cek isi sebelum disalin ke folder aplikasi -----------
+cek <- readRDS(file.path(DIR_RDS, "validitas_fci_fmce.rds"))
+cat(sprintf("\nFCI vs FMCE: N = %d, %s = %.3f, p = %.3g\n",
+            cek$n, cek$metode, cek$korelasi, cek$p_value))
+cat("Reliabilitas empiris IRT:", readRDS(file.path(DIR_RDS, "irt_models.rds"))$reliabilitas, "\n")
+stopifnot(!"Key" %in% names(readRDS(file.path(DIR_RDS, "ctt_distractor.rds"))))
+stopifnot(!"Jenis_Baris" %in% names(readRDS(file.path(DIR_RDS, "qmatrix_validitas_aikenV.rds"))$tabel_aiken))
+cat("\nSelesai. Salin isi folder", DIR_RDS, "ke folder app.R dan timpa file lama.\n")
+cat("cfa_5faktor.rds dan cfa_5faktor_fitobj.rds TIDAK diganti (tetap data lama).\n")
+```
+```
+
+

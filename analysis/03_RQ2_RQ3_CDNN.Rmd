@@ -1,0 +1,3409 @@
+---
+title: "DATA OLAH FASE 18PK REV01"
+output:
+  html_document:
+    df_print: paged
+---
+
+#PROSES ATUR KONSISTENSI DATA
+```{r}
+# ============================================================
+# CHUNK SETUP -- WAJIB DIJALANKAN PERTAMA, SEBELUM LIBRARY APAPUN
+# ============================================================
+
+# 1. Kunci RcppParallel ke 1 thread
+Sys.setenv(RCPP_PARALLEL_NUM_THREADS = "1")
+
+# 2. Kunci BLAS/LAPACK dan OpenMP ke 1 thread
+if (!requireNamespace("RhpcBLASctl", quietly = TRUE)) {
+  install.packages("RhpcBLASctl")
+}
+library(RhpcBLASctl)
+blas_set_num_threads(1)
+omp_set_num_threads(1)
+
+# 3. [TAMBAH] Kunci jenis generator bilangan acak 
+RNGkind(kind = "Mersenne-Twister", normal.kind = "Inversion",
+        sample.kind = "Rejection")
+
+
+# ── SAKELAR ANALISIS (semua keputusan di satu tempat) ────────
+SEED_UTAMA     <- 2026
+FILE_QMAT      <- "Q-MATRIXS 21SEP26.xlsx"
+STRUKTUR_Q     <- "NON_HIERARKI"                   # K8: "NON_HIERARKI" (Q_item_v1) | "HIERARKI" (Q_item_v2)
+GERBANG_S2     <- "SEMUA"                          # "MAP" = hanya non-master (Jielili dkk.) | "SEMUA" = tanpa gerbang (G3)
+BANDING_25     <- FALSE                            # K10: TRUE untuk pembanding 25 butir
+ITEM_BUANG_K10 <- paste0("Q", c(6, 7, 8, 12, 21))  # K10
+BUKTI_KODE <- "MANIFES"   # "CDM" = kode MAP apa adanya | "MANIFES" = hanya kode yang didukung pengecoh yang dipilih
+KODE_NI <- "ABAIKAN"   # kode tidak teridentifikasi di Stage 2: "ABAIKAN" (dipakai) atau "BUKTI_LANGSUNG"
+FITUR_OPSI <- "ONEHOT"   # "ONEHOT" = 150 kolom opsi | "ENC_LAMA" = enc 1-5 + bin (cara lama) | "BIN" = bin saja
+K_OUTER <- 5   # jumlah outer fold (nested CV)
+K_INNER <- 5   # jumlah inner fold (pemilihan hyperparameter)
+
+
+# 4. [TAMBAH] Seed acuan (seed di tiap fungsi tetap seperti semula)
+SEED_UTAMA <- 2026
+
+# [TAMBAH] K10. Pembanding 25 butir (opsional, default mati)
+BANDING_25      <- FALSE              # ubah ke TRUE untuk melihat perbandingan
+STRUKTUR_Q <- "NON_HIERARKI"   # [TAMBAH] K8. "NON_HIERARKI" (Q_item_v1) atau "HIERARKI" (Q_item_v2)
+ITEM_BUANG_K10  <- paste0("Q", c(6, 7, 8, 12, 21))
+
+FILE_QMAT <- "Q-MATRIXS 21SEP26.xlsx"   # [TAMBAH] satu tempat untuk nama file Q-matrix
+
+# 5. [TAMBAH] Catat versi R dan paket
+writeLines(c(paste("Dijalankan:", format(Sys.time())),
+             capture.output(sessionInfo())),
+           "LOG_sessionInfo.txt")
+
+cat("✓ Setup reproducibility selesai:\n")
+cat("  - RCPP_PARALLEL_NUM_THREADS = 1\n")
+cat("  - BLAS threads = 1\n")
+cat("  - OMP threads = 1\n")
+cat("  - RNG =", paste(RNGkind(), collapse = " / "), "\n")
+```
+
+#INPUT PACKAGE
+```{r}
+# ============================================================
+# PIPELINE: RESPONS FCI → OUTPUT LABEL ANN
+# ============================================================
+
+# Pembacaan dan psikometri
+library(readxl)
+library(mirt)
+library(GDINA)
+
+# MASS sebelum dplyr agar select() tidak tertimpa
+library(MASS)          # polr() untuk contrasting groups dan baseline ordinal
+library(dplyr)
+library(tidyr)
+
+# Pemodelan dan evaluasi
+library(nnet)          # [TAMBAH] K12: ANN utama (nnet + decay)
+library(GA)            # skema GA (RQ2a)
+library(caret)         # [ISYARAT] cek lagi setelah Tahap 7 direvisi
+library(pROC)
+library(irr)           # kappa2(), kappam.fleiss()
+# randomForest dan gbm TIDAK dimuat, cukup terpasang (dipanggil dengan randomForest:: dan gbm::)
+
+# [ISYARAT] dihapus setelah Tahap 7 dan 8 selesai direvisi, karena kode lama di sana masih memakainya
+library(smotefamily)   # K11: tidak dipakai lagi di Tahap 6 revisi
+library(neuralnet)     # K12: digantikan nnet
+
+# Grafik
+library(ggplot2)
+library(patchwork)
+library(gridExtra)
+
+set.seed(SEED_UTAMA)   # [UBAH] dari set.seed(42), mengikuti seed utama
+
+```
+
+#TAHAP 1: BACA & PERSIAPAN DATA
+```{r}
+# ============================================================
+# TAHAP 1: BACA & PERSIAPAN DATA
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("TAHAP 1: BACA & PERSIAPAN DATA\n")
+cat(strrep("=", 60), "\n\n")
+
+# ── 1A. Baca data mentah ─────────────────────────────────────
+df_raw    <- read_excel("DATA_OLAH_ANN_FASE 1-2.xlsx", sheet = 1)
+kunci_raw <- read_excel("DATA_OLAH_ANN_FASE 1-2.xlsx", sheet = 2)
+
+cat(paste0("✓ Data mentah   : ", nrow(df_raw), " responden × ",
+           ncol(df_raw), " kolom\n"))
+
+# ── 1B. Identifikasi kolom ───────────────────────────────────
+# Kolom item: Q1-Q30
+item_cols <- paste0("Q", 1:30)
+n_item    <- 30
+
+# Cek ketersediaan kolom item
+missing_items <- setdiff(item_cols, names(df_raw))
+if (length(missing_items) > 0)
+  stop(paste("Kolom tidak ditemukan:", paste(missing_items, collapse=", ")))
+
+# Cek kolom waktu (untuk Kondisi B)
+has_time <- "time" %in% names(df_raw)
+cat(paste0("✓ Kolom waktu   : ",
+           ifelse(has_time, "ADA", "TIDAK ADA — Tahap 2 hanya untuk Kondisi A"), "\n"))
+
+# ── 1C. Ekstrak komponen data ────────────────────────────────
+# [UBAH] bersihkan sekali: huruf besar + buang spasi
+resp_raw <- as.data.frame(lapply(df_raw[, item_cols],
+                                 function(x) toupper(trimws(as.character(x)))))
+rownames(resp_raw) <- df_raw[[1]]
+
+# [TAMBAH] pemeriksaan ID dan isian
+stopifnot(!anyDuplicated(rownames(resp_raw)))
+isian_salah <- setdiff(unique(unlist(resp_raw)), c("A", "B", "C", "D", "E", NA))
+if (length(isian_salah) > 0) stop("Isian di luar A-E: ", paste(isian_salah, collapse = ", "))
+cat("✓ Jawaban kosong:", sum(is.na(resp_raw)), "sel pada",
+    sum(rowSums(is.na(resp_raw)) > 0), "mahasiswa\n")
+
+# Kunci jawaban (tetap)
+kunci_cols <- intersect(item_cols, names(kunci_raw))
+kunci_vec  <- toupper(as.character(unlist(kunci_raw[1, kunci_cols])))
+names(kunci_vec) <- kunci_cols
+
+# ── 1D. Scoring 0/1 ─────────────────────────────────────────
+resp_01 <- matrix(0L, nrow = nrow(resp_raw), ncol = n_item,
+                  dimnames = list(rownames(resp_raw), item_cols))
+for (j in item_cols) {
+  # [UBAH] jawaban kosong dihitung salah (0), bukan NA
+  resp_01[, j] <- as.integer(!is.na(resp_raw[[j]]) & resp_raw[[j]] == kunci_vec[j])
+}
+resp_01 <- as.data.frame(resp_01)
+N_total <- nrow(resp_01)
+
+# ── 1E. Waktu (jika ada) ─────────────────────────────────────
+if (has_time) {
+  time_vec   <- as.numeric(df_raw$time)
+  TIME_LIMIT <- 1800  # 30 menit dalam detik
+  rt_ratio   <- time_vec / TIME_LIMIT
+  cat(paste0("✓ RT ratio : min=", round(min(rt_ratio, na.rm=TRUE), 3),
+             " | mean=", round(mean(rt_ratio, na.rm=TRUE), 3),
+             " | max=", round(max(rt_ratio, na.rm=TRUE), 3), "\n\n"))
+} else {
+  time_vec <- rep(NA, N_total)
+  rt_ratio <- rep(NA, N_total)
+}
+
+# ── 1F. Feature Engineering ──────────────────────────────────
+# Encoding opsi A-E → integer (untuk RF)
+option_map <- c(A=1, B=2, C=3, D=4, E=5)
+resp_enc   <- as.data.frame(
+  lapply(resp_raw, function(x) option_map[toupper(trimws(x))])
+)
+names(resp_enc) <- paste0(item_cols, "_enc")
+
+# Proporsi benar per responden
+prop_correct <- rowMeans(resp_01)
+
+# Shannon Entropy distraktor (dari jawaban salah)
+calc_entropy <- function(choice_row, score_row) {
+  wrong_idx    <- which(score_row == 0)
+  if (length(wrong_idx) == 0) return(0)
+  wrong_choices <- choice_row[wrong_idx]
+  wrong_choices <- wrong_choices[!is.na(wrong_choices)]
+  if (length(wrong_choices) == 0) return(0)
+  freq_tbl <- table(wrong_choices) / length(wrong_choices)
+  -sum(freq_tbl * log2(freq_tbl + 1e-10))
+}
+
+entropy_dist <- sapply(seq_len(N_total), function(i) {
+  calc_entropy(as.character(resp_raw[i, ]),
+               as.numeric(resp_01[i, ]))
+})
+
+cat("✓ Feature engineering selesai:\n")
+cat(paste0("  - Scoring 0/1 (", n_item, " fitur)\n"))
+cat(paste0("  - Encoding A-E (", n_item, " fitur)\n"))
+cat("  - Proporsi benar (1 fitur)\n")
+cat("  - Entropy distraktor (1 fitur)\n")
+if (has_time) cat("  - RT ratio (1 fitur)\n")
+
+# ── 1G. Data Demografi (sheet 3) ─────────────────────────────
+demografi_raw <- read_excel("DATA_OLAH_ANN_FASE 1-2.xlsx", sheet = 3)
+cat(paste0("✓ Data demografi: ", nrow(demografi_raw), " responden × ",
+           ncol(demografi_raw), " kolom\n"))
+
+```
+
+# TAHAP 2: DATA CLEANING (Kondisi B — filter RT saja)
+```{r}
+# ============================================================
+# TAHAP 2: DATA CLEANING (Kondisi B — filter RT saja)
+# ============================================================
+if (!has_time) {
+  cat("⚠ Kolom waktu tidak tersedia. Semua data masuk Kondisi A\n\n")
+  idx_valid_B <- seq_len(N_total)
+} else {
+
+  # [UBAH] ambang dinyatakan dalam detik agar tidak bergeser
+  #        jika TIME_LIMIT diubah (K6)
+  RT_MIN_DETIK <- 450                       # 7,5 menit
+  RT_MIN_VALID <- RT_MIN_DETIK / TIME_LIMIT # = 0,25 bila TIME_LIMIT = 1800
+
+  # [TAMBAH] pemeriksaan waktu kosong
+  n_na_time <- sum(is.na(time_vec))
+  if (n_na_time > 0)
+    cat("⚠", n_na_time, "mahasiswa tanpa catatan waktu, tidak masuk Kondisi B\n")
+
+  idx_valid_B   <- which(time_vec >= RT_MIN_DETIK)
+  idx_invalid_B <- which(time_vec <  RT_MIN_DETIK)
+  pct_removed   <- (N_total - length(idx_valid_B)) / N_total * 100
+
+  cat(paste0("Kondisi A (tanpa filter): N = ", N_total, "\n"))
+  cat(paste0("Waktu < ", RT_MIN_DETIK, " detik      : N = ",
+             length(idx_invalid_B), " (", round(pct_removed, 1), "%)\n"))
+  cat(paste0("Waktu >= ", RT_MIN_DETIK, " detik     : N = ",
+             length(idx_valid_B), "\n\n"))
+
+  # ... (blok distribusi RT dan peringatan >30% tetap seperti semula) ...
+
+  # [TAMBAH] penanda untuk analisis sensitivitas ambang
+  ambang_sens <- c(0.15, 0.20, 0.25, 0.30)          # proporsi dari 30 menit
+  flag_rt <- sapply(ambang_sens, function(a) !is.na(time_vec) & time_vec >= a * 1800)
+  colnames(flag_rt) <- paste0("lolos_", ambang_sens)
+  rownames(flag_rt) <- rownames(resp_01)
+  cat("Jumlah lolos per ambang:\n"); print(colSums(flag_rt))
+
+  # [TAMBAH] rincian tersaring per akreditasi (menjawab catatan penguji)
+  dem_rt <- demografi_raw[match(rownames(resp_01), demografi_raw$ID), ]
+  tab_ial <- table(Akreditasi = dem_rt$IAL,
+                   Status = ifelse(seq_len(N_total) %in% idx_valid_B, "lolos", "tersaring"))
+  cat("\nTersaring per akreditasi (1=Unggul, 2=Baik Sekali, 3=Baik, 4=Belum):\n")
+  print(cbind(tab_ial, Persen_tersaring = round(100 * prop.table(tab_ial, 1)[, "tersaring"], 1)))
+}
+
+# ── Siapkan dua kondisi dataset (tetap) ──────────────────────
+resp_A <- resp_01
+resp_B <- resp_01[idx_valid_B, ]
+ids_B  <- rownames(resp_B)                 # [TAMBAH]
+
+N_A <- nrow(resp_A); N_B <- nrow(resp_B)
+rt_A <- rt_ratio;    rt_B <- rt_ratio[idx_valid_B]
+resp_raw_A <- resp_raw
+resp_raw_B <- resp_raw[idx_valid_B, ]
+
+cat(paste0("✓ Kondisi A: N = ", N_A, "\n"))
+cat(paste0("✓ Kondisi B: N = ", N_B, "\n\n"))
+```
+# TAHAP 3: IRT — PEMILIHAN MODEL & ESTIMASI THETA
+```{r}
+# ============================================================
+# TAHAP 3: IRT — PEMILIHAN MODEL & ESTIMASI THETA
+# Dijalankan untuk Kondisi A dan Kondisi B
+# ============================================================
+cat("\n")
+cat(strrep("=", 60), "\n")
+cat("TAHAP 3: IRT — PEMILIHAN MODEL & ESTIMASI THETA\n")
+cat(strrep("=", 60), "\n\n")
+
+# ── Fungsi fit IRT & ekstrak fit indices ─────────────────────
+run_irt <- function(resp_mat, label_kondisi) {
+
+  cat(paste0(strrep("-", 60), "\n"))
+  cat(paste0("Kondisi ", label_kondisi,
+             " (N = ", nrow(resp_mat), ")\n"))
+  
+  
+
+  # ── Fit 1PL (Rasch) ────────────────────────────────────────
+  cat("Fitting 1PL (Rasch)...\n")
+  mod_1pl <- tryCatch(
+    mirt(resp_mat, model=1, itemtype="Rasch",
+         verbose=FALSE, SE=FALSE),
+    error = function(e) {
+      cat("  ⚠ 1PL error:", e$message, "\n"); NULL
+    }
+  )
+  if (!is.null(mod_1pl)) cat("  ✓ 1PL selesai\n")
+
+  # ── Fit 2PL ────────────────────────────────────────────────
+  cat("Fitting 2PL...\n")
+  mod_2pl <- tryCatch(
+    mirt(resp_mat, model=1, itemtype="2PL",
+         verbose=FALSE, SE=FALSE),
+    error = function(e) {
+      cat("  ⚠ 2PL error:", e$message, "\n"); NULL
+    }
+  )
+  if (!is.null(mod_2pl)) cat("  ✓ 2PL selesai\n")
+
+  # ── Fit 3PL dengan prior c ~ Beta(5,17) ────────────────────
+  cat("Fitting 3PL dengan prior c ~ Beta(5,17)...\n")
+  n_item        <- ncol(resp_mat)
+  syntax_3pl    <- paste0(
+    "F1 = 1-", n_item, "\n",
+    "PRIOR = (1-", n_item, ", g, expbeta, 5, 17)"
+  )
+  mod_3pl <- tryCatch(
+    mirt(resp_mat, model=syntax_3pl,
+         itemtype="3PL", verbose=FALSE,
+         SE=FALSE, technical=list(NCYCLES=2000)),
+    error = function(e) {
+      cat("  ⚠ 3PL error:", e$message, "\n"); NULL
+    }
+  )
+  if (!is.null(mod_3pl)) cat("  ✓ 3PL selesai\n\n")
+
+  # ── Kumpulkan model yang berhasil ──────────────────────────
+  mod_list <- list()
+  if (!is.null(mod_1pl)) mod_list[["1PL"]] <- mod_1pl
+  if (!is.null(mod_2pl)) mod_list[["2PL"]] <- mod_2pl
+  if (!is.null(mod_3pl)) mod_list[["3PL"]] <- mod_3pl
+
+  if (length(mod_list) == 0)
+    stop("Semua model IRT gagal difit.")
+  
+    # [TAMBAH] cek konvergensi sebelum seleksi model
+  konv <- sapply(mod_list, function(m) extract.mirt(m, "converged"))
+  cat("Konvergensi:", paste(names(konv), konv, collapse = " | "), "\n")
+  if (any(!konv)) {
+    cat("  ⚠ Model tidak konvergen dikeluarkan dari seleksi:",
+        paste(names(konv)[!konv], collapse = ", "), "\n")
+    mod_list <- mod_list[konv]
+  }
+  if (length(mod_list) == 0) stop("Tidak ada model IRT yang konvergen.")
+
+  # ── Tabel perbandingan AIC & BIC ───────────────────────────
+  fit_tbl <- lapply(names(mod_list), function(nm) {
+    m  <- mod_list[[nm]]
+    tf <- m@Fit
+    data.frame(
+      Model  = nm,
+      logLik = round(tf$logLik,    2),
+      AIC    = round(tf$AIC,       2),
+      BIC    = round(tf$BIC,       2),
+      stringsAsFactors = FALSE
+    )
+  })
+  df_fit <- do.call(rbind, fit_tbl)
+  df_fit$Delta_AIC <- round(df_fit$AIC - min(df_fit$AIC), 2)
+  df_fit$Delta_BIC <- round(df_fit$BIC - min(df_fit$BIC), 2)
+  df_fit$Best_AIC  <- ifelse(df_fit$Delta_AIC == 0, "✓", "")
+  df_fit$Best_BIC  <- ifelse(df_fit$Delta_BIC == 0, "✓", "")
+
+  cat("Tabel Perbandingan Model IRT:\n")
+  print(df_fit[, c("Model","AIC","BIC",
+                   "Delta_AIC","Delta_BIC",
+                   "Best_AIC","Best_BIC")],
+        row.names=FALSE)
+
+  # ── Pilih model terbaik (BIC) ──────────────────────────────
+  best_name <- df_fit$Model[which.min(df_fit$BIC)]
+  mod_best  <- mod_list[[best_name]]
+  cat(paste0("\n  Model terbaik (BIC): ", best_name, "\n\n"))
+
+  # [TAMBAH opsional] fit global dan fit butir model terbaik
+  m2_res <- tryCatch(M2(mod_best), error = function(e) NULL)
+  if (!is.null(m2_res)) print(round(m2_res[, c("M2","df","p","RMSEA","SRMSR","CFI")], 3))
+  ifit <- tryCatch(itemfit(mod_best, fit_stats = "S_X2"), error = function(e) NULL)
+  if (!is.null(ifit)) {
+    ifit$p_fdr <- p.adjust(ifit$p.S_X2, "BH")
+    cat("Butir misfit (S-X2, p_FDR < .05):",
+        paste(ifit$item[ifit$p_fdr < .05], collapse = ", "), "\n")
+  }
+  
+  # ── Parameter item dari model terbaik ──────────────────────
+  cat("Parameter item (5 item pertama):\n")
+  item_par <- coef(mod_best, IRTpars=TRUE, simplify=TRUE)$items
+  print(round(head(item_par, 5), 3))
+  cat("\n")
+
+  # ── Estimasi theta (MAP) ───────────────────────────────────
+  cat("Estimasi theta (MAP)...\n")
+  theta_res <- tryCatch({
+    fs <- fscores(mod_best, method="MAP",
+                  full.scores.SE=TRUE)
+    list(theta = as.vector(fs[,1]),
+         se    = as.vector(fs[,2]))
+  }, error = function(e) {
+    cat("  ⚠ fscores error:", e$message, "\n")
+    list(theta = rep(NA, nrow(resp_mat)),
+         se    = rep(NA, nrow(resp_mat)))
+  })
+  
+  names(theta_res$theta) <- rownames(resp_mat)   # [TAMBAH]
+  names(theta_res$se)    <- rownames(resp_mat)   # [TAMBAH]
+
+  cat(paste0("  θ mean = ",
+             round(mean(theta_res$theta, na.rm=TRUE), 3),
+             " | SD = ",
+             round(sd(theta_res$theta, na.rm=TRUE), 3),
+             " | min = ",
+             round(min(theta_res$theta, na.rm=TRUE), 3),
+             " | max = ",
+             round(max(theta_res$theta, na.rm=TRUE), 3),
+             "\n\n"))
+
+  # ── Reliability ────────────────────────────────────────────
+  cat("Reliabilitas model:\n")
+  # [UBAH] pakai theta_res yang sudah ada
+  rel <- tryCatch({
+    var_theta <- var(theta_res$theta, na.rm = TRUE)
+    var_se    <- mean(theta_res$se^2, na.rm = TRUE)
+    round(var_theta / (var_theta + var_se), 4)
+  }, error = function(e) { cat("  ⚠ Reliability error:", e$message, "\n"); NA })
+  
+cat(paste0("  Marginal reliability: ", rel, "\n\n"))
+
+# ── Return ─────────────────────────────────────────────────
+return(list(
+  model_name  = best_name,
+  mod_best    = mod_best,
+  mod_list    = mod_list,
+  df_fit      = df_fit,
+  theta       = theta_res$theta,
+  theta_se    = theta_res$se,
+  reliability = rel,
+  m2          = m2_res,
+  itemfit = ifit
+))
+}
+
+
+# ── Jalankan untuk Kondisi A ──────────────────────────────────
+cat("══ KONDISI A: TANPA FILTER RT ══\n\n")
+irt_A <- run_irt(as.matrix(resp_A), "A")
+
+# ── Jalankan untuk Kondisi B ──────────────────────────────────
+cat("══ KONDISI B: DENGAN FILTER RT ══\n\n")
+irt_B <- run_irt(as.matrix(resp_B), "B")
+# ── [TAMBAH] K10. Pembanding 25 butir (hanya jika BANDING_25 = TRUE) ──
+if (BANDING_25) {
+  item_25 <- setdiff(item_cols, ITEM_BUANG_K10)
+  cat("\n══ PEMBANDING K10: 25 BUTIR (tanpa",
+      paste(ITEM_BUANG_K10, collapse = ", "), ") ══\n\n")
+  irt_A25 <- run_irt(as.matrix(resp_A[, item_25]), "A-25")
+  irt_B25 <- run_irt(as.matrix(resp_B[, item_25]), "B-25")
+
+  banding_irt <- function(i30, i25, lbl) {
+    data.frame(
+      Kondisi       = lbl,
+      Model_30      = i30$model_name,
+      Model_25      = i25$model_name,
+      Rel_30        = round(i30$reliability, 4),
+      Rel_25        = round(i25$reliability, 4),
+      Rho_theta     = round(cor(i30$theta, i25$theta[names(i30$theta)],
+                                method = "spearman", use = "complete.obs"), 4)
+    )
+  }
+  tabel_K10_irt <- rbind(banding_irt(irt_A, irt_A25, "A"),
+                         banding_irt(irt_B, irt_B25, "B"))
+  cat("\nPerbandingan IRT 30 vs 25 butir\n")
+  cat("(AIC/BIC tidak dibandingkan antar-set butir karena datanya berbeda)\n")
+  print(tabel_K10_irt, row.names = FALSE)
+  saveRDS(list(irt_A25 = irt_A25, irt_B25 = irt_B25, tabel = tabel_K10_irt),
+          "K10_banding_irt.rds")
+}
+
+# ── Ringkasan perbandingan kedua kondisi ──────────────────────
+cat(strrep("=", 60), "\n")
+cat("RINGKASAN TAHAP 3\n")
+cat(strrep("=", 60), "\n\n")
+
+cat(paste0("Kondisi A (N=", nrow(resp_A), "):\n"))
+cat(paste0("  Model terbaik : ", irt_A$model_name, "\n"))
+cat(paste0("  θ mean        : ",
+           round(mean(irt_A$theta, na.rm=TRUE), 3), "\n"))
+cat(paste0("  Reliability   : ",
+           round(irt_A$reliability, 4), "\n\n"))
+
+cat(paste0("Kondisi B (N=", nrow(resp_B), "):\n"))
+cat(paste0("  Model terbaik : ", irt_B$model_name, "\n"))
+cat(paste0("  θ mean        : ",
+           round(mean(irt_B$theta, na.rm=TRUE), 3), "\n"))
+cat(paste0("  Reliability   : ",
+           round(irt_B$reliability, 4), "\n\n"))
+
+# ── Simpan theta sebagai x23 untuk ANN ───────────────────────
+# [UBAH] θ dipakai untuk validasi y1 (Section I), BUKAN input ANN
+theta_A <- irt_A$theta
+theta_B <- irt_B$theta
+cat("✓ theta_A dan theta_B siap untuk validasi y1 (Section I)\n\n")
+cat(strrep("=", 60), "\n")
+cat("TAHAP 3 SELESAI — Siap ke TAHAP 4 (CDM)\n")
+cat(strrep("=", 60), "\n")
+
+```
+# 4A. BACA Q-MATRIX
+```{r}
+# ============================================================
+# TAHAP 4: CDM — LABEL CONSTRUCTION
+# Stage 1: Profil penguasaan konsep → label y1
+# Stage 2: Profil miskonsepsi → label y2
+# Dijalankan untuk Kondisi A dan Kondisi B
+# ============================================================
+cat("\n")
+cat(strrep("=", 60), "\n")
+cat("TAHAP 4: CDM — LABEL CONSTRUCTION\n")
+cat(strrep("=", 60), "\n\n")
+
+# ============================================================
+# 4A. BACA Q-MATRIX
+# ============================================================
+cat("--- 4A. Baca Q-Matrix ---\n\n")
+
+qmat_raw_v1 <- read_excel(FILE_QMAT, sheet = "VERSI 1", col_names = TRUE)
+qmat_raw_v2 <- read_excel(FILE_QMAT, sheet = "VERSI 2", col_names = TRUE)
+
+
+# [UBAH] saring baris berlabel Qx_A..Qx_E, laporkan baris lain
+bersihkan_qmat <- function(raw, lbl) {
+  lab  <- trimws(as.character(raw[[1]]))
+  sah  <- !is.na(lab) & grepl("^Q[0-9]+_[A-E]$", lab)
+  if (any(!sah)) {
+    cat("  ⚠", lbl, ":", sum(!sah), "baris dibuang (bukan Qx_A..Qx_E). Label:",
+        paste(head(lab[!sah], 5), collapse = ", "), "\n")
+  }
+  m <- as.matrix(raw[sah, -1])
+  rownames(m) <- lab[sah]
+  mode(m) <- "integer"
+  m
+}
+mat_v1 <- bersihkan_qmat(qmat_raw_v1, "VERSI 1")
+mat_v2 <- bersihkan_qmat(qmat_raw_v2, "VERSI 2")
+row_labels <- rownames(mat_v1)
+stopifnot("Label baris VERSI 2 tidak sama dengan VERSI 1" =
+            setequal(rownames(mat_v2), row_labels))
+mat_v2 <- mat_v2[row_labels, ]
+
+# ── [TAMBAH] Pemeriksaan Q-matrix ────────────────────────────
+label_harap <- paste0(rep(item_cols, each = 5), "_", LETTERS[1:5])
+stopifnot(
+  "Urutan/nama baris Q-matrix tidak sesuai Q1_A ... Q30_E" =
+    identical(row_labels, label_harap),
+  "Kolom VERSI 1 dan VERSI 2 berbeda" =
+    identical(colnames(mat_v1), colnames(mat_v2)),
+  "Ada sel kosong (NA) di Q-matrix" =
+    !anyNA(mat_v1) && !anyNA(mat_v2),
+  "Q-matrix berisi nilai selain 0/1" =
+    all(mat_v1 %in% 0:1) && all(mat_v2 %in% 0:1)
+)
+
+kA <- grep("^A", colnames(mat_v1), value = TRUE)
+kM <- grep("^M", colnames(mat_v1), value = TRUE)
+
+cek_kunci <- function(mat, lbl) {
+  hasil <- sapply(item_cols, function(it) {
+    sub   <- mat[paste0(it, "_", LETTERS[1:5]), kA, drop = FALSE]
+    baris <- LETTERS[1:5][rowSums(sub) > 0]
+    paste(baris, collapse = "")
+  })
+  salah <- hasil != kunci_vec[item_cols]
+  if (any(salah)) {
+    print(data.frame(Butir = item_cols[salah],
+                     Baris_A_terisi = hasil[salah],
+                     Kunci = kunci_vec[item_cols][salah]), row.names = FALSE)
+    stop("Baris konsep Q-matrix [", lbl, "] tidak cocok dengan kunci jawaban")
+  }
+  cat("  ✓", lbl, ": tiap butir punya tepat 1 baris konsep dan cocok dengan kunci\n")
+}
+cek_kunci(mat_v1, "VERSI 1")
+cek_kunci(mat_v2, "VERSI 2")
+
+# Kode M hanya di baris pengecoh, dan tiap kode M muncul minimal sekali
+baris_kunci <- paste0(item_cols, "_", kunci_vec[item_cols])
+stopifnot("Ada kode M di baris kunci" = sum(mat_v1[baris_kunci, kM]) == 0)
+m_kosong <- kM[colSums(mat_v1[, kM]) == 0]
+if (length(m_kosong)) cat("  ⚠ Kode M tanpa opsi:", paste(m_kosong, collapse = ", "), "\n")
+
+# Kolom M VERSI 1 dan VERSI 2 seharusnya sama (beda hanya pola A kumulatif)
+cat("  Kolom M VERSI 1 = VERSI 2:", identical(mat_v1[, kM], mat_v2[, kM]), "\n")
+
+# Jumlah butir per atribut (non-hierarkis), juga dasar cek K10
+n_butir_atr <- colSums(mat_v1[baris_kunci, kA])
+cat("  Butir per atribut (VERSI 1):",
+    paste(names(n_butir_atr), n_butir_atr, sep = "=", collapse = " | "), "\n")
+if (BANDING_25) {
+  baris_25 <- baris_kunci[!item_cols %in% ITEM_BUANG_K10]
+  n_25 <- colSums(mat_v1[baris_25, kA])
+  cat("  Butir per atribut 25 butir   :",
+      paste(names(n_25), n_25, sep = "=", collapse = " | "), "\n")
+}
+
+# Identifikasi kolom konsep dan miskonsepsi
+col_names  <- colnames(mat_v1)
+konsep_cols <- col_names[grepl("^A", col_names)]
+misc_cols   <- col_names[grepl("^M", col_names)]
+
+n_konsep <- length(konsep_cols)
+n_misc   <- length(misc_cols)
+
+cat(paste0("✓ Q-matrix dibaca: ", nrow(mat_v1),
+           " baris × ", ncol(mat_v1), " kolom\n"))
+cat(paste0("  Atribut konsep     : ",
+           n_konsep, " (", paste(konsep_cols, collapse=", "), ")\n"))
+cat(paste0("  Atribut miskonsepsi: ", n_misc,
+           " (M1–M", n_misc, ")\n\n"))
+```
+# 4B. KONVERSI DATA RESPONS → FORMAT OPTION-LEVEL
+```{r}
+# ============================================================
+# 4B. KONVERSI DATA RESPONS → FORMAT OPTION-LEVEL
+# ============================================================
+cat("--- 4B. Konversi Respons ke Format Option-Level ---\n\n")
+
+konversi_option_level <- function(resp_raw_df, item_cols) {
+  N    <- nrow(resp_raw_df)
+  opts <- c("A","B","C","D","E")
+
+  # Buat matriks 150 kolom (30 item × 5 opsi)
+  opt_mat <- matrix(0L,
+    nrow = N,
+    ncol = length(item_cols) * length(opts),
+    dimnames = list(
+      rownames(resp_raw_df),
+      as.vector(outer(item_cols, opts,
+                      function(i,o) paste0(i,"_",o)))
+    )
+  )
+
+  for (j in item_cols) {
+    for (o in opts) {
+      col_name        <- paste0(j, "_", o)
+      resp_j          <- toupper(trimws(resp_raw_df[[j]]))
+      opt_mat[, col_name] <- as.integer(!is.na(resp_j) & resp_j == o)   # [UBAH]
+    }
+  }
+  return(as.data.frame(opt_mat))
+}
+
+# Konversi untuk Kondisi A dan B
+opt_A <- konversi_option_level(resp_raw_A, item_cols)
+opt_B <- konversi_option_level(resp_raw_B, item_cols)
+
+# [TAMBAH] pemeriksaan option-level
+cek_opt <- function(opt, r01, lbl) {
+  stopifnot("Urutan mahasiswa option-level ≠ resp_01" =
+              identical(rownames(opt), rownames(r01)),
+            "Ada NA di option-level" = !anyNA(opt))
+  per_butir <- sapply(item_cols, function(j)
+    rowSums(opt[, paste0(j, "_", LETTERS[1:5])]))
+  stopifnot("Ada butir dengan >1 opsi terpilih" = all(per_butir <= 1))
+  # skor benar dari option-level harus sama dengan resp_01
+  benar <- sapply(item_cols, function(j) opt[, paste0(j, "_", kunci_vec[j])])
+  stopifnot("Skor dari option-level ≠ resp_01" =
+              all(benar == as.matrix(r01[, item_cols])))
+  cat("  ✓", lbl, ": urutan cocok, tanpa NA, 1 opsi per butir,",
+      "skor benar = resp_01 | sel kosong =", sum(per_butir == 0), "\n")
+}
+cek_opt(opt_A, resp_A, "Kondisi A")
+cek_opt(opt_B, resp_B, "Kondisi B")
+
+
+cat(paste0("✓ Option-level Kondisi A: ",
+           nrow(opt_A), " × ", ncol(opt_A), "\n"))
+cat(paste0("✓ Option-level Kondisi B: ",
+           nrow(opt_B), " × ", ncol(opt_B), "\n\n"))
+
+```
+# 4C. EKSTRAK ITEM-LEVEL CONCEPT Q-MATRIX (STAGE 1)
+```{r}
+# ============================================================
+# 4C. EKSTRAK ITEM-LEVEL CONCEPT Q-MATRIX (STAGE 1)
+# ============================================================
+cat("--- 4C. Ekstrak Item-Level Concept Q-Matrix ---\n\n")
+
+ekstrak_item_qmat <- function(mat_full, konsep_cols,
+                               item_cols, label="") {
+  n_item   <- length(item_cols)
+  item_q   <- matrix(0L,
+    nrow = n_item,
+    ncol = length(konsep_cols),
+    dimnames = list(item_cols, konsep_cols))
+
+  for (i in seq_len(n_item)) {
+    # Cari baris opsi untuk item ke-i
+    idx  <- grep(paste0("^", item_cols[i], "_"),
+                 rownames(mat_full))
+    sub  <- mat_full[idx, konsep_cols, drop=FALSE]
+
+    # Keyed option = baris dengan jumlah > 0
+    sums  <- rowSums(sub)
+    keyed <- which(sums > 0)
+
+    if (length(keyed) > 0) {
+      item_q[i, ] <- sub[keyed[1], ]
+    }
+  }
+  cat(paste0("✓ Item Q-matrix [", label, "]: ",
+             nrow(item_q), " × ", ncol(item_q), "\n"))
+  return(item_q)
+}
+
+Q_item_v1 <- ekstrak_item_qmat(mat_v1, konsep_cols,
+                                item_cols, "Non-Hierarkis")
+Q_item_v2 <- ekstrak_item_qmat(mat_v2, konsep_cols,
+                                item_cols, "Hierarkis")
+
+# [TAMBAH] K8. Q aktif untuk Stage 1 dan semua turunan per atribut
+Q_item_aktif <- if (STRUKTUR_Q == "HIERARKI") Q_item_v2 else Q_item_v1
+cat("  Struktur Q Stage 1 aktif:", STRUKTUR_Q, "\n")
+
+# [UBAH] tampilkan Q yang benar-benar dipakai
+cat("\nQ_item aktif untuk Stage 1 [", STRUKTUR_Q, "] (5 item pertama):\n")
+print(head(Q_item_aktif, 5))
+cat("\n")
+
+# [TAMBAH] cek kelengkapan Q (syarat identifikasi Stage 1)
+cat("  Atribut per butir VERSI 1 :", paste(range(rowSums(Q_item_v1)), collapse = "–"), "\n")
+cat("  Butir atribut-tunggal per atribut (VERSI 1):",
+    paste(konsep_cols, colSums(Q_item_v1[rowSums(Q_item_v1) == 1, ]),
+          sep = "=", collapse = " | "), "\n")
+stopifnot("Ada atribut tanpa butir atribut-tunggal (Q tidak lengkap)" =
+            all(colSums(Q_item_v1[rowSums(Q_item_v1) == 1, ]) > 0))
+cat("\n")
+```
+# 4D. FUNGSI CDM — STAGE 1 & STAGE 2 
+```{r}
+# ============================================================
+# 4D. FUNGSI CDM — STAGE 1 & STAGE 2 
+# ============================================================
+
+run_cdm <- function(resp_01_mat, opt_mat, Q_item, mat_full, Q_item_stage2,
+                    konsep_cols, misc_cols, item_cols, label_kondisi) {
+
+  set.seed(2026)   # <- TAMBAHAN: kunci hasil GDINA() agar reproducible
+
+  cat(paste0(strrep("-", 60), "\n"))
+  cat(paste0("CDM Kondisi ", label_kondisi,
+             " (N=", nrow(resp_01_mat), ")\n"))
+  cat(paste0(strrep("-", 60), "\n\n"))
+
+  resp_bin <- as.matrix(resp_01_mat)
+  mode(resp_bin) <- "integer"
+  opt_bin  <- as.matrix(opt_mat)
+  mode(opt_bin) <- "integer"
+
+  # ── STAGE 1: Penguasaan Konsep ───────────────────────────
+  cat("STAGE 1: Diagnosis Penguasaan Konsep (DINA)...\n")
+
+  fit_s1 <- tryCatch(
+  GDINA(dat   = resp_bin,
+        Q     = Q_item,
+        model = "GDINA",     # <- diganti dari "DINA" (21 Sep 2026)
+        verbose = 0),
+  error = function(e) {
+    cat("  ⚠ GDINA error:", e$message, "\n"); NULL   # <- pesan error disesuaikan
+  }
+)
+
+  if (is.null(fit_s1)) {
+    cat("  ⚠ Stage 1 gagal\n")
+    return(NULL)
+  }
+  cat("  ✓ Stage 1 selesai\n")
+
+  # Fit indices Stage 1
+  tf_s1  <- fit_s1$testfit
+  abs_s1 <- tryCatch(modelfit(fit_s1), error=function(e) NULL)
+
+  cat(paste0("  AIC    : ", round(tf_s1$AIC, 2), "\n"))
+  cat(paste0("  BIC    : ", round(tf_s1$BIC, 2), "\n"))
+  if (!is.null(abs_s1) && is.numeric(abs_s1$RMSEA2)) {
+  cat(paste0("  RMSEA2 : ", round(abs_s1$RMSEA2, 4), "\n"))
+} else {
+  cat("  RMSEA2 : tidak dapat dihitung (df terlalu rendah utk M2 -- wajar utk GDINA 6-atribut hierarkis, parameter sangat banyak)\n")
+}
+
+  # Profil penguasaan per mahasiswa (MAP) -- SELALU biner 0/1,
+  # dipakai utk y1 dan Stage 2 (butuh keputusan tegas)
+  mastery_prob <- personparm(fit_s1, what="MAP")
+  mastery_prob <- mastery_prob[, -ncol(mastery_prob), drop = FALSE]
+  mastery_df   <- as.data.frame(mastery_prob)
+  colnames(mastery_df) <- konsep_cols
+  rownames(mastery_df) <- rownames(resp_01_mat)   # <<< PERBAIKAN 1
+
+  # ══════════════════════════════════════════════════════════
+  # TAMBAHAN BARU (2): versi KONTINU (marginal probability)
+  # ══════════════════════════════════════════════════════════
+  mastery_prob_mp <- personparm(fit_s1, what="mp")
+  mastery_df_mp   <- as.data.frame(mastery_prob_mp)
+  colnames(mastery_df_mp) <- konsep_cols
+  rownames(mastery_df_mp) <- rownames(resp_01_mat)
+
+  # Distribusi profil penguasaan
+  cat("\n  Rata-rata P(mastery) per atribut:\n")
+  for (a in konsep_cols) {
+    cat(paste0("    ", a, ": ",
+               round(mean(mastery_df[[a]]), 3), "\n"))
+  }
+
+  # Label y1: profil biner per atribut (dari MAP)
+  y1_df <- as.data.frame(
+    lapply(mastery_df, function(x) as.integer(x >= 0.5)))
+  colnames(y1_df) <- paste0("y1_", konsep_cols)
+  rownames(y1_df) <- rownames(resp_01_mat)         # <<< PERBAIKAN 1
+
+  cat("\n  Distribusi profil y1 (10 paling umum):\n")
+  profil_y1 <- apply(y1_df, 1, paste, collapse="")
+  freq_profil <- sort(table(profil_y1), decreasing=TRUE)
+  print(head(freq_profil, 10))
+
+  # ── STAGE 2: Diagnosis Miskonsepsi ───────────────────────
+  cat("\nSTAGE 2: Diagnosis Miskonsepsi...\n")
+
+  misc_prob_list <- list()
+  misc_fit_list  <- list()
+
+    for (a in konsep_cols) {
+    cat(paste0("  Atribut ", a, "...\n"))
+    set.seed(2026 + which(konsep_cols == a))   # <- TAMBAHAN: kunci ulang per atribut
+
+    idx_nonmaster <- if (GERBANG_S2 == "SEMUA") seq_len(nrow(mastery_df)) else
+                     which(mastery_df[[a]] < 0.5)          # [UBAH] sakelar gerbang Stage 2
+
+    if (length(idx_nonmaster) < 10) {
+      cat(paste0("    ⚠ Terlalu sedikit non-master (",
+                 length(idx_nonmaster),
+                 ") — skip\n"))
+      next
+    }
+
+    item_a <- item_cols[Q_item_stage2[, a] == 1]
+
+    if (length(item_a) == 0) next
+
+    misc_cols_a <- c()
+    for (it in item_a) {
+      idx_rows <- grep(paste0("^", it, "_"),
+                       rownames(mat_full))
+      sub      <- mat_full[idx_rows, misc_cols, drop=FALSE]
+      active_m <- misc_cols[colSums(sub) > 0]
+      misc_cols_a <- union(misc_cols_a, active_m)
+    }
+
+    if (length(misc_cols_a) == 0) next
+
+    opt_cols_a <- as.vector(outer(
+      item_a, c("A","B","C","D","E"),
+      function(i,o) paste0(i,"_",o)))
+    opt_cols_a <- intersect(opt_cols_a, colnames(opt_bin))
+
+    if (length(opt_cols_a) == 0) next
+
+    baris_valid <- opt_cols_a[rowSums(
+      mat_full[opt_cols_a, misc_cols_a, drop=FALSE]) > 0]
+
+    if (length(baris_valid) < 2) {
+      cat(paste0("    ⚠ Opsi valid terlalu sedikit (",
+                 length(baris_valid), ") — skip\n"))
+      next
+    }
+
+    Q_misc_opsi <- mat_full[baris_valid, misc_cols_a, drop = FALSE]
+    resp_misc   <- opt_bin[idx_nonmaster, baris_valid, drop = FALSE]
+
+    fit_misc <- tryCatch(
+      GDINA(dat   = resp_misc,
+            Q     = Q_misc_opsi,
+            model = "DINA",
+            verbose = 0),
+      error = function(e) NULL
+    )
+
+    
+    if (!is.null(fit_misc)) {
+      prob_misc <- personparm(fit_misc, what="MAP")
+      prob_misc <- prob_misc[, -ncol(prob_misc), drop = FALSE]
+      prob_df   <- as.data.frame(prob_misc)
+      colnames(prob_df) <- misc_cols_a
+
+      prob_misc_mp <- personparm(fit_misc, what="mp")
+      prob_df_mp   <- as.data.frame(prob_misc_mp)
+      colnames(prob_df_mp) <- misc_cols_a
+
+      misc_prob_list[[a]] <- list(
+        idx_nonmaster = idx_nonmaster,
+        prob          = prob_df,
+        prob_mp       = prob_df_mp,
+        misc_cols     = misc_cols_a
+      )
+      misc_fit_list[[a]] <- fit_misc
+      cat(paste0("    ✓ ", length(misc_cols_a),
+                 " miskonsepsi | ",
+                 length(idx_nonmaster),
+                 " non-master\n"))
+    } else {
+      cat(paste0("    ⚠ Stage 2 atribut ", a, " gagal\n"))
+    }
+  }
+
+  # ── Gabungkan probabilitas miskonsepsi ───────────────────
+  N <- nrow(resp_bin)
+  misc_full <- matrix(0,
+    nrow = N,
+    ncol = length(misc_cols),
+    dimnames = list(rownames(resp_01_mat), misc_cols))   # <<< PERBAIKAN 1
+
+  misc_full_mp <- matrix(0,
+    nrow = N,
+    ncol = length(misc_cols),
+    dimnames = list(rownames(resp_01_mat), misc_cols))   # <<< PERBAIKAN 1
+
+  for (a in names(misc_prob_list)) {
+    res   <- misc_prob_list[[a]]
+    idx   <- res$idx_nonmaster
+    m_col <- res$misc_cols
+    valid_m <- intersect(m_col, misc_cols)
+    if (length(valid_m) > 0) {
+      misc_full[idx, valid_m] <-
+        as.matrix(res$prob[, valid_m, drop=FALSE])
+
+      misc_full_mp[idx, valid_m] <-
+        as.matrix(res$prob_mp[, valid_m, drop=FALSE])
+    }
+  }
+
+  misc_full_df    <- as.data.frame(misc_full)
+  misc_full_mp_df <- as.data.frame(misc_full_mp)
+  rownames(misc_full_df)    <- rownames(resp_01_mat)   # <<< PERBAIKAN 1
+  rownames(misc_full_mp_df) <- rownames(resp_01_mat)   # <<< PERBAIKAN 1
+
+  # ── Label y2: kategori miskonsepsi ───────────────────────
+  skor_misc <- rowMeans(misc_full_df)
+  names(skor_misc) <- rownames(resp_01_mat)   # <<< PERBAIKAN 1
+
+  thr_low  <- quantile(skor_misc, 0.33)
+  thr_high <- quantile(skor_misc, 0.67)
+
+  y2 <- ifelse(skor_misc <= thr_low,  "Rendah",
+        ifelse(skor_misc <= thr_high, "Sedang",
+                                      "Tinggi"))
+  names(y2) <- rownames(resp_01_mat)   # <<< PERBAIKAN 1
+
+  cat("\n  Distribusi y2 SEMENTARA (tertil, akan diganti contrasting groups di 4F):\n")
+  print(table(y2))
+  cat(paste0("  Threshold: Rendah < ",
+             round(thr_low, 4),
+             " | Sedang <= ",
+             round(thr_high, 4),
+             " | Tinggi > ",
+             round(thr_high, 4), "\n\n"))
+
+  return(list(
+    # Stage 1
+    fit_s1          = fit_s1,
+    mastery_prob    = mastery_df,      # MAP (biner)
+    mastery_prob_mp = mastery_df_mp,   # <<< BARU: kontinu, utk visualisasi
+    y1              = y1_df,
+    # Stage 2
+    misc_prob       = misc_full_df,
+    misc_prob_mp    = misc_full_mp_df,
+    skor_misc       = skor_misc,
+    y2              = y2,
+    thr_low         = thr_low,
+    thr_high        = thr_high,
+    misc_fit_list   = misc_fit_list
+  ))
+}
+```
+
+# 4E. JALANKAN CDM — KONDISI A (dengan checkpoint RDS)
+```{r}
+# ============================================================
+# 4E (KONDISI A): JALANKAN CDM, OTOMATIS CHECKPOINT KE .rds
+# ============================================================
+# [TAMBAH] nama checkpoint mengikuti semua pengaturan yang memengaruhi CDM
+kunci_ckpt <- paste(STRUKTUR_Q, GERBANG_S2,
+                    substr(unname(tools::md5sum(FILE_QMAT)), 1, 8),
+                    length(item_cols), sep = "_")
+file_checkpoint_A <- paste0("cdm_A_", nrow(resp_A), "_", kunci_ckpt, ".rds")   # [UBAH]
+
+
+if (file.exists(file_checkpoint_A)) {
+  cat("✓ Checkpoint ditemukan, memuat cdm_A dari '", file_checkpoint_A, "'...\n", sep="")
+  cdm_A <- readRDS(file_checkpoint_A)
+  cat("✓ cdm_A dimuat (tidak dihitung ulang)\n")
+} else {
+  cat("\n══ KONDISI A: TANPA FILTER RT ══\n\n")
+  cdm_A <- run_cdm(
+    resp_01_mat   = resp_A,
+    opt_mat       = opt_A,
+    Q_item        = Q_item_aktif,   # [UBAH] K8, diatur oleh STRUKTUR_Q
+    Q_item_stage2 = Q_item_v1,      # non-hierarkis (Stage 2) -- cegah kelas laten meledak
+    mat_full      = mat_v2,
+    konsep_cols   = konsep_cols,
+    misc_cols     = misc_cols,
+    item_cols     = item_cols,
+    label_kondisi = "A"
+  )
+  saveRDS(cdm_A, file_checkpoint_A)
+  cat("\n✓ cdm_A selesai dihitung, tersimpan ke '", file_checkpoint_A, "'\n", sep="")
+}
+```
+
+# 4E. JALANKAN CDM — KONDISI B (dengan checkpoint RDS)
+```{r}
+# ============================================================
+# 4E (KONDISI B): JALANKAN CDM, OTOMATIS CHECKPOINT KE .rds
+# ============================================================
+
+file_checkpoint_B <- paste0("cdm_B_", nrow(resp_B), "_", kunci_ckpt, ".rds")   # [UBAH]
+
+if (file.exists(file_checkpoint_B)) {
+  cat("✓ Checkpoint ditemukan, memuat cdm_B dari '", file_checkpoint_B, "'...\n", sep="")
+  cdm_B <- readRDS(file_checkpoint_B)
+  cat("✓ cdm_B dimuat (tidak dihitung ulang)\n")
+} else {
+  cat("\n══ KONDISI B: DENGAN FILTER RT ══\n\n")
+  cdm_B <- run_cdm(
+    resp_01_mat   = resp_B,
+    opt_mat       = opt_B,
+    Q_item        = Q_item_aktif,   # [UBAH] K8, diatur oleh STRUKTUR_Q
+    Q_item_stage2 = Q_item_v1,      # non-hierarkis (Stage 2) -- cegah kelas laten meledak
+    mat_full      = mat_v2,
+    konsep_cols   = konsep_cols,
+    misc_cols     = misc_cols,
+    item_cols     = item_cols,
+    label_kondisi = "B"
+  )
+  saveRDS(cdm_B, file_checkpoint_B)
+  cat("\n✓ cdm_B selesai dihitung, tersimpan ke '", file_checkpoint_B, "'\n", sep="")
+}
+```
+
+#### 4E-R1. KALIBRASI DAN PENSKORAN TERPISAH [TAMBAH]
+```{r}
+source("R1_CDM_KALIBRASI_SKOR.R")
+
+# (a) R1 harus setara dengan run_cdm pada data yang sama
+cek_B <- cek_setara_lama(cdm_B, resp_B, opt_B, konsep_cols, misc_cols, item_cols)
+
+# (b) Kelayakan parameter tetap: kalibrasi separuh-1, skor separuh-2
+uk_B <- uji_kelayakan_cdm(resp_B, opt_B, spek_cdm, konsep_cols, misc_cols,
+                          item_cols, seed = SEED_UTAMA)
+saveRDS(uk_B, paste0("R1_uji_kelayakan_B_", kunci_ckpt, ".rds"))
+```
+
+
+```{r}
+source("R1_CDM_KALIBRASI_SKOR.R")
+```
+
+#### 4E-R2. LABEL CDM DARI R1 (satu mesin untuk seluruh data dan Tahap 6) [TAMBAH]
+```{r}
+label_r1 <- function(cdm_obj, resp01, opt, lbl) {
+  f_ck <- paste0("R1_label_", lbl, "_", nrow(resp01), "_", kunci_ckpt, "_", BUKTI_KODE, ".rds")
+  if (file.exists(f_ck)) { cat("✓ Memuat", f_ck, "\n"); return(readRDS(f_ck)) }
+  m <- kalibrasi_cdm(resp01, opt, spek_cdm, konsep_cols, misc_cols, item_cols, paste0(lbl, "-penuh"))
+  s <- skor_cdm(m, resp01, opt)
+  cdm_obj$mastery_prob    <- s$mastery_map
+  cdm_obj$mastery_prob_mp <- s$mastery_mp
+  cdm_obj$y1              <- s$y1
+  cdm_obj$misc_prob       <- s$misc_map
+  cdm_obj$misc_prob_mp    <- s$misc_mp
+  cdm_obj$misc_map_cdm    <- s$misc_map_cdm
+  cdm_obj$manifes         <- s$manifes
+  cdm_obj$n_tanpa_bukti   <- s$n_tanpa_bukti
+  cdm_obj$skor_misc       <- s$skor_misc
+  cdm_obj$model_r1        <- m
+  cdm_obj$sumber_label    <- paste("R1 |", GERBANG_S2, "|", BUKTI_KODE)
+  saveRDS(cdm_obj, f_ck); cat("✓ Tersimpan", f_ck, "\n")
+  cdm_obj
+}
+cdm_A <- label_r1(cdm_A, resp_A, opt_A, "A")
+cdm_B <- label_r1(cdm_B, resp_B, opt_B, "B")
+
+# Ringkasan dampak penyaringan bukti
+for (k in c("A", "B")) {
+  o <- if (k == "A") cdm_A else cdm_B
+  cat(sprintf("\nKondisi %s | kode CDM tanpa bukti yang disaring: %d (rerata %.2f per mahasiswa)\n",
+              k, sum(o$n_tanpa_bukti), mean(o$n_tanpa_bukti)))
+  cat(sprintf("  rerata kode: CDM %.2f -> final %.2f | mahasiswa 0 kode final: %d\n",
+              mean(rowSums(o$misc_map_cdm)), mean(rowSums(o$misc_prob)),
+              sum(rowSums(o$misc_prob) == 0)))
+}
+cat("\nKode yang paling sering disaring (Kondisi B):\n")
+print(head(sort(colSums(cdm_B$misc_map_cdm == 1 & cdm_B$manifes == 0), decreasing = TRUE), 10))
+```
+
+
+# VERIFIKASI: CEK POLARISASI PROFIL SETELAH GANTI KE G-DINA
+```{r}
+# ============================================================
+# VERIFIKASI: CEK POLARISASI PROFIL STAGE 1
+# ============================================================
+n_atribut_gdina <- rowSums(cdm_B$y1)
+skor_total <- rowSums(as.matrix(resp_B))
+idx_median <- which(skor_total >= 12 & skor_total <= 18)
+persen_ekstrem <- round(mean(n_atribut_gdina[idx_median] %in% c(0, 6)) * 100, 1)
+
+cat("=== VERIFIKASI: distribusi n_atribut (cdm_B, G-DINA,", STRUKTUR_Q, ") utk skor 12-18 ===\n")
+print(table(n_atribut_gdina[idx_median]))
+cat(paste0("\nJumlah siswa skor 12-18: ", length(idx_median), "\n"))
+cat(paste0("Profil EKSTREM (0 atau 6 atribut): ",
+           sum(n_atribut_gdina[idx_median] %in% c(0, 6)),
+           " (", persen_ekstrem, "%)\n\n"))
+
+cat("Perbandingan:\n")
+cat("  DINA (hierarkis, lama)              : 74.4%\n")
+cat("  G-DINA (", STRUKTUR_Q, ", sekarang) : ", persen_ekstrem, "%\n", sep = "")
+
+# ── [TAMBAH] (1) Guessing dan slip per butir Stage 1 ─────────
+cat("\n=== (1) Guessing dan slip butir Stage 1 ===\n")
+gs <- coef(cdm_B$fit_s1, what = "gs")
+kol_g <- grep("guess", colnames(gs), ignore.case = TRUE, value = TRUE)[1]
+kol_s <- grep("slip",  colnames(gs), ignore.case = TRUE, value = TRUE)[1]
+cat("Ringkasan guessing:\n"); print(round(summary(gs[, kol_g]), 3))
+cat("Ringkasan slip:\n");     print(round(summary(gs[, kol_s]), 3))
+cat("Butir dengan slip > 0,30    :",
+    paste(rownames(gs)[gs[, kol_s] > .30], collapse = ", "), "\n")
+cat("Butir dengan guessing > 0,30:",
+    paste(rownames(gs)[gs[, kol_g] > .30], collapse = ", "), "\n")
+if (BANDING_25 || TRUE) {   # selalu tampil: butir kandidat K10
+  cat("Butir K10 (", paste(ITEM_BUANG_K10, collapse = ", "), "):\n", sep = "")
+  print(round(gs[rownames(gs) %in% ITEM_BUANG_K10, c(kol_g, kol_s), drop = FALSE], 3))
+}
+
+# ── [TAMBAH] (2) Seberapa banyak klasifikasi yang ragu ────────
+cat("\n=== (2) Klasifikasi ragu (P(mastery) di rentang 0,2-0,8) ===\n")
+mp <- as.matrix(cdm_B$mastery_prob_mp)
+cat("Seluruh sel mahasiswa x atribut :", round(mean(mp > .2 & mp < .8), 3), "\n")
+cat("Per atribut:\n")
+print(round(colMeans(mp > .2 & mp < .8), 3))
+cat("Khusus skor 12-18               :",
+    round(mean(mp[idx_median, ] > .2 & mp[idx_median, ] < .8), 3), "\n")
+
+# ── [TAMBAH] (3) Polarisasi per rentang skor total ────────────
+cat("\n=== (3) Proporsi profil ekstrem per rentang skor total ===\n")
+rentang <- cut(skor_total, c(-1, 6, 11, 18, 24, 30),
+               labels = c("0-6", "7-11", "12-18", "19-24", "25-30"))
+tabel_polar <- data.frame(
+  N       = as.vector(table(rentang)),
+  Ekstrem = round(as.vector(tapply(n_atribut_gdina %in% c(0, 6), rentang, mean)), 3),
+  Semua_0 = as.vector(tapply(n_atribut_gdina == 0, rentang, sum)),
+  Semua_6 = as.vector(tapply(n_atribut_gdina == 6, rentang, sum)),
+  row.names = levels(rentang))
+print(tabel_polar)
+
+```
+
+# TAHAP 4F: CONTRASTING GROUPS — VALIDASI CUTOFF Y2 (KONDISI B)
+```{r}
+# ============================================================
+# TAHAP 4F: CONTRASTING GROUPS UNTUK CUTOFF Y2
+# ============================================================
+library(MASS)   # polr()
+library(irr)    # kappam.fleiss()
+
+cat(strrep("=", 60), "\n")
+cat("TAHAP 4F: CONTRASTING GROUPS UNTUK CUTOFF Y2\n")
+cat(strrep("=", 60), "\n\n")
+
+# ── 4F.1 Baca crosswalk & filter ke kode valid Kondisi B ───
+crosswalk <- read.csv("crosswalk_100.csv", stringsAsFactors = FALSE)
+crosswalk_valid <- crosswalk[crosswalk$status == "VALID_B", ]
+
+cat(paste0("✓ Kode valid (Kondisi B): ", nrow(crosswalk_valid),
+           " dari 100\n"))
+cat(paste0("  Dikeluarkan: ", sum(crosswalk$status != "VALID_B"),
+           " (17 RT<0.25, 2 ambigu pola jawaban S061/S090)\n\n"))
+
+# ── 4F.2 Baca rating gabungan 6 DOSEN CG (bukan RQ3c!) ──────
+# Sumber: "Rating_Dosen_CutOff.xlsx", Sheet2 (kolom ID, Rater1-6).
+# Sheet1 di file yg sama cuma pola jawaban Item1-Item30 (referensi
+# rater saat menilai), tidak dipakai langsung di sini.
+rating_raw <- read_excel("Rating_Dosen_CutOff.xlsx", sheet = "Sheet2")
+rater_cols <- paste0("Rater", 1:6)
+
+lvl <- c("Rendah", "Sedang", "Tinggi")
+rating_num <- as.data.frame(lapply(rating_raw[, rater_cols],
+                    function(x) match(x, lvl)))
+
+# ── 4F.3 Kesepakatan antar-rater (Fleiss' Kappa) ────────────
+# Dihitung pada 100 kode (sebelum filter Kondisi B), karena
+# ini menilai konsistensi rater terhadap instrumen, bukan
+# terhadap populasi Kondisi B secara khusus.
+fleiss_res <- kappam.fleiss(rating_num)
+cat(paste0("✓ Fleiss' Kappa (6 dosen CG, 100 kode): ",
+           round(fleiss_res$value, 3),
+           " (p=", format.pval(fleiss_res$p.value, digits=3), ")\n\n"))
+
+# ── 4F.4 Agregasi ke label konsensus (majority vote) ────────
+# kategori_penguasaan_dosen = konsensus KATEGORI PENGUASAAN
+# KONSEP dari 6 dosen -- dipakai sbg kriteria eksternal utk
+# validasi cutoff Y2 (misconception severity), BUKAN label
+# miskonsepsi RQ3c.
+modus <- function(v) {
+  tb <- table(v)
+  names(tb)[which.max(tb)]
+}
+rating_raw$kategori_penguasaan_dosen <- factor(
+  apply(rating_num, 1, function(row) lvl[as.integer(modus(row))]),
+  levels = lvl, ordered = TRUE
+)
+n_seri <- sum(apply(rating_num, 1, function(r) { tb <- table(r); sum(tb == max(tb)) > 1 }))
+cat("  Pola dengan suara seri (modus tidak tunggal):", n_seri,
+    "| aturan: kategori penguasaan lebih rendah dipilih\n\n")
+
+# ── 4F.5 Filter ke n=81 valid & mapping ke ID asli ──────────
+rating_valid <- merge(rating_raw, crosswalk_valid,
+                       by.x = "ID",
+                       by.y = "kode_instrumen")
+cat(paste0("✓ N setelah filter Kondisi B: ", nrow(rating_valid),
+           " (target: 81)\n"))
+if (nrow(rating_valid) != 81) {
+  cat("  ⚠ PERHATIAN: N tidak sama dengan 81 — cek kolom ID/kode ",
+      "sebelum lanjut (kemungkinan mismatch format nama kolom ",
+      "atau kode)\n")
+}
+
+# ── 4F.6 Gabungkan dengan skor_misc CDM Kondisi B ───────────
+skor_df <- data.frame(id_asli = rownames(resp_B),
+                      skor_misc = as.numeric(cdm_B$skor_misc))
+gab <- merge(skor_df,
+             rating_valid[, c("id_asli", "kategori_penguasaan_dosen")],
+             by = "id_asli")
+cat(paste0("✓ N tergabung dengan skor_misc: ", nrow(gab), "\n"))
+print(table(gab$kategori_penguasaan_dosen))
+
+# Deskriptif: kelompok skor_misc = 0 (tidak terdeteksi kode miskonsepsi oleh CDM)
+cat("\nRating dosen menurut skor_misc = 0 vs > 0 (n = ", nrow(gab), "):\n", sep = "")
+print(table(skor_misc_0 = gab$skor_misc == 0, dosen = gab$kategori_penguasaan_dosen))
+
+# ── 4F.7 FUNGSI cut-score (dipakai lagi DI DALAM FOLD, Tahap 6) ──
+# Kriteria eksternal = kategori PENGUASAAN dari dosen, dibalik:
+#   penguasaan Tinggi <-> miskonsepsi Rendah
+# Ambang dinyatakan dalam JUMLAH KODE (skor_misc = k / n_misc).
+N_MISC <- length(misc_cols)
+PETA_BALIK <- c(Rendah = "Tinggi", Sedang = "Sedang", Tinggi = "Rendah")
+LVL_Y2 <- c("Rendah", "Sedang", "Tinggi")
+
+kalibrasi_cutoff <- function(skor_misc, kriteria, n_misc = N_MISC) {
+  d <- data.frame(skor_misc = skor_misc,
+                  kat = factor(kriteria, levels = LVL_Y2, ordered = TRUE))
+  if (any(table(d$kat) == 0))
+    return(list(ok = FALSE, pesan = "ada kategori dosen kosong di data kalibrasi"))
+  fit <- tryCatch(polr(kat ~ skor_misc, data = d, Hess = TRUE),
+                  error = function(e) NULL)
+  if (is.null(fit)) return(list(ok = FALSE, pesan = "polr gagal"))
+
+  t_val <- coef(summary(fit))["skor_misc", "t value"]
+  k     <- 0:n_misc
+  y2_k  <- factor(PETA_BALIK[as.character(
+             predict(fit, data.frame(skor_misc = k / n_misc), type = "class"))],
+             levels = LVL_Y2)
+  maks_rendah <- max(c(-1, k[y2_k == "Rendah"]))
+  maks_sedang <- max(c(maks_rendah, k[y2_k == "Sedang"]))
+  list(ok = TRUE, fit = fit, n = nrow(d),
+       b = unname(coef(fit)["skor_misc"]),
+       p = 2 * pnorm(abs(t_val), lower.tail = FALSE),
+       monoton = all(diff(as.integer(y2_k)) >= 0),
+       maks_rendah = maks_rendah, maks_sedang = maks_sedang,
+       sedang_kosong = maks_sedang == maks_rendah,
+       tabel = data.frame(n_kode = k, y2 = y2_k))
+}
+
+terapkan_cutoff <- function(cut, skor_misc, n_misc = N_MISC) {
+  k <- round(skor_misc * n_misc)
+  y <- ifelse(k <= cut$maks_rendah, "Rendah",
+       ifelse(k <= cut$maks_sedang, "Sedang", "Tinggi"))
+  factor(setNames(y, names(skor_misc)), levels = LVL_Y2)
+}
+
+# ── 4F.8 Kalibrasi pada 81 pola (untuk PELAPORAN Bab IV) ────
+# Catatan: ini memakai seluruh 81 pola. Untuk evaluasi ANN,
+# kalibrasi diulang di dalam fold Tahap 6 (hanya pola di data latih).
+cut_B <- kalibrasi_cutoff(gab$skor_misc, gab$kategori_penguasaan_dosen)
+if (!cut_B$ok) stop("Kalibrasi cut-score gagal: ", cut_B$pesan)
+
+cat("\nRingkasan polr (n = ", cut_B$n, "):\n", sep = "")
+print(summary(cut_B$fit))
+cat(sprintf("\nKoefisien skor_misc = %.3f | p = %s | prediksi monoton: %s\n",
+            cut_B$b, format.pval(cut_B$p, digits = 3), cut_B$monoton))
+cat(sprintf("Ambang y2: Rendah 0-%d kode | Sedang %d-%d kode | Tinggi >= %d kode\n",
+            cut_B$maks_rendah, cut_B$maks_rendah + 1, cut_B$maks_sedang,
+            cut_B$maks_sedang + 1))
+if (cut_B$sedang_kosong) cat("  ⚠ Kategori Sedang tidak pernah diprediksi\n")
+
+# ── 4F.9 Terapkan ke seluruh Kondisi B ──────────────────────
+cdm_B$y2       <- terapkan_cutoff(cut_B, cdm_B$skor_misc)
+cdm_B$thr_low  <- cut_B$maks_rendah / N_MISC   # Rendah  : skor_misc <= thr_low
+cdm_B$thr_high <- cut_B$maks_sedang / N_MISC   # Sedang  : skor_misc <= thr_high
+cdm_B$cutoff   <- cut_B
+cdm_B$y2_source <- sprintf("contrasting groups (polr, n=%d, p=%s)",
+                           cut_B$n, format.pval(cut_B$p, digits = 3))
+cat("\nDistribusi y2 Kondisi B:\n"); print(table(cdm_B$y2))
+
+# ── 4F.10 Pratinjau stabilitas cut-score (gambaran untuk Tahap 6) ──
+# 5 lipatan atas 81 pola: kalibrasi pada 4/5, catat ambangnya.
+set.seed(SEED_UTAMA)
+lipat <- sample(rep(1:5, length.out = nrow(gab)))
+stab_cut <- do.call(rbind, lapply(1:5, function(f) {
+  c_f <- kalibrasi_cutoff(gab$skor_misc[lipat != f],
+                          gab$kategori_penguasaan_dosen[lipat != f])
+  data.frame(Lipatan = f, n = sum(lipat != f), ok = c_f$ok,
+             Maks_Rendah = if (c_f$ok) c_f$maks_rendah else NA,
+             Maks_Sedang = if (c_f$ok) c_f$maks_sedang else NA)
+}))
+cat("\nStabilitas ambang (jumlah kode) bila 1/5 pola rating disisihkan:\n")
+print(stab_cut, row.names = FALSE)
+
+# ── 4F.11 Visualisasi ───────────────────────────────────────
+k_B <- round(cdm_B$skor_misc * N_MISC)
+hist(k_B, breaks = seq(-0.5, max(k_B) + 0.5, 1),
+     main = "Jumlah kode miskonsepsi & ambang y2 (Kondisi B)",
+     xlab = "Jumlah kode M terdeteksi", col = "grey85", border = "white")
+abline(v = c(cut_B$maks_rendah, cut_B$maks_sedang) + 0.5,
+       col = "firebrick", lwd = 2, lty = 2)
+
+cat("\n", strrep("=", 60), "\nTAHAP 4F SELESAI — cdm_B$y2 final\n",
+    strrep("=", 60), "\n", sep = "")
+
+# ============================================================
+# TAHAP 4F (LANJUTAN): KONDISI A
+# ============================================================
+cdm_A$y2       <- terapkan_cutoff(cut_B, cdm_A$skor_misc)
+cdm_A$thr_low  <- cdm_B$thr_low
+cdm_A$thr_high <- cdm_B$thr_high
+cdm_A$cutoff   <- cut_B
+cdm_A$y2_source <- "contrasting groups (ambang dari Kondisi B, diterapkan ke A)"
+cat("Distribusi y2 Kondisi A (ambang sama dgn Kondisi B):\n")
+print(table(cdm_A$y2))
+```
+#Tambahan 
+```{r}
+# ── 4F.12 [TAMBAH] Sirkularitas Stage 1 -> y2: sebaran y2 per kelompok profil ──
+for (k in c("A", "B")) {
+  o <- if (k == "A") cdm_A else cdm_B
+  profil   <- apply(o$y1, 1, paste, collapse = "")
+  kel_prof <- factor(ifelse(profil == "111111", "Kuasai semua",
+                     ifelse(profil == "000000", "Kuasai none", "Campuran")),
+                     levels = c("Kuasai semua", "Campuran", "Kuasai none"))
+  tb <- table(Profil = kel_prof, y2 = o$y2)
+  cat("\nKondisi", k, "- jumlah mahasiswa:\n"); print(tb)
+  cat("Kondisi", k, "- persen per baris:\n");   print(round(prop.table(tb, 1) * 100, 1))
+}
+```
+#TAHAP 4G: RINGKASAN LABEL Y1 DAN Y2
+```{r}
+# ============================================================
+# 4G. RINGKASAN LABEL Y1 DAN Y2
+# ============================================================
+cat(strrep("=", 60), "\n")
+cat("RINGKASAN TAHAP 4 — LABEL Y1 DAN Y2\n")
+cat(strrep("=", 60), "\n\n")
+
+for (kondisi in c("A","B")) {
+  cdm_obj <- if (kondisi=="A") cdm_A else cdm_B
+  N_k     <- if (kondisi=="A") N_A else N_B
+
+  if (is.null(cdm_obj)) next
+
+  cat(paste0("Kondisi ", kondisi, " (N=", N_k, "):\n"))
+  cat("  Sumber label :", cdm_obj$sumber_label, "\n")
+  cat(sprintf("  Ambang y2    : Rendah 0-%d kode | Sedang %d-%d | Tinggi >= %d\n",
+              cdm_obj$cutoff$maks_rendah, cdm_obj$cutoff$maks_rendah + 1,
+              cdm_obj$cutoff$maks_sedang, cdm_obj$cutoff$maks_sedang + 1))
+  cat(paste0(strrep("-", 60), "\n\n"))
+  cat("  y1 — Profil penguasaan per atribut:\n")
+  for (a in konsep_cols) {
+    col_a <- paste0("y1_", a)
+    n_mas <- sum(cdm_obj$y1[[col_a]])
+    cat(paste0("    ", a, " dikuasai: ", n_mas,
+               " (", round(n_mas/N_k*100,1), "%)\n"))
+  }
+  cat("  y2 — Kategori miskonsepsi:\n")
+  tbl_y2 <- table(cdm_obj$y2)
+  for (nm in names(tbl_y2)) {
+    cat(paste0("    ", nm, ": ", tbl_y2[nm],
+               " (", round(tbl_y2[nm]/N_k*100,1),
+               "%)\n"))
+  }
+  cat("\n")
+}
+saveRDS(list(cdm_A = cdm_A, cdm_B = cdm_B,
+             sakelar = list(STRUKTUR_Q = STRUKTUR_Q, GERBANG_S2 = GERBANG_S2,
+                            BUKTI_KODE = BUKTI_KODE, SEED_UTAMA = SEED_UTAMA)),
+        paste0("LABEL_FINAL_", kunci_ckpt, "_", BUKTI_KODE, ".rds"))
+cat("✓ Label y1 dan y2 siap untuk TAHAP 5 (konstruksi fitur ANN)\n\n")
+cat(strrep("=", 60), "\n")
+cat("TAHAP 4 SELESAI — Siap ke TAHAP 5\n")
+cat(strrep("=", 60), "\n")
+
+
+#Cek - Distribusi skor miskonsepsi (Kondisi B, y2 versi final)
+cat("Ringkasan skor miskonsepsi:\n")
+print(summary(cdm_B$skor_misc))
+k_maks <- max(round(cdm_B$skor_misc * length(misc_cols)))
+hist(cdm_B$skor_misc,
+     breaks = (seq(-0.5, k_maks + 0.5, 1)) / length(misc_cols),
+     main = "Distribusi Skor Miskonsepsi (Kondisi B)",
+     xlab = "Skor")
+abline(v = (c(cdm_B$cutoff$maks_rendah, cdm_B$cutoff$maks_sedang) + 0.5) / length(misc_cols),
+       col = "red", lty = 2, lwd = 2)
+legend("topright",
+       legend = c("cutoff contrasting groups"),
+       col = "red", lty = 2, lwd = 2)
+```
+
+# TAHAP 5 : KONSTRUKSI FITUR INPUT ANN(REVISI)
+```{r}
+# ============================================================
+# TAHAP 5: KONSTRUKSI FITUR INPUT ANN
+# ============================================================
+konstruksi_fitur <- function(opt_df, resp_01_df, resp_raw_df, cdm_obj,
+                             item_cols, konsep_cols, Q_atr,
+                             mode_opsi = FITUR_OPSI, label_kondisi = "") {
+  id  <- rownames(resp_01_df)
+  stopifnot(identical(rownames(opt_df), id), identical(rownames(resp_raw_df), id))
+
+  # (1) Informasi pilihan opsi
+  bin <- as.data.frame(lapply(resp_01_df[, item_cols], as.numeric))
+  colnames(bin) <- paste0("bin_", item_cols)
+  if (mode_opsi == "ONEHOT") {                 # 150 kolom, kunci sudah termuat
+    kol    <- paste0(rep(item_cols, each = 5), "_", LETTERS[1:5])
+    f_opsi <- as.data.frame(lapply(opt_df[, kol], as.numeric))
+    colnames(f_opsi) <- paste0("opt_", kol)
+  } else if (mode_opsi == "ENC_LAMA") {        # 30 enc (skala tetap 0-1) + 30 bin
+    peta   <- c(A = 1, B = 2, C = 3, D = 4, E = 5)
+    f_opsi <- as.data.frame(lapply(resp_raw_df[, item_cols], function(x) {
+      v <- peta[toupper(trimws(as.character(x)))]
+      ifelse(is.na(v), 0, (v - 1) / 4) }))
+    colnames(f_opsi) <- paste0("enc_", item_cols)
+    f_opsi <- cbind(f_opsi, bin)
+  } else if (mode_opsi == "BIN") {             # 30 kolom 0/1
+    f_opsi <- bin
+  } else stop("FITUR_OPSI tidak dikenal: ", mode_opsi)
+
+  # (2) Proporsi benar per atribut, mengikuti Q aktif (bukan Q kumulatif)
+  prop <- as.data.frame(lapply(konsep_cols, function(a)
+    rowMeans(resp_01_df[, item_cols[Q_atr[item_cols, a] == 1], drop = FALSE])))
+  colnames(prop) <- paste0("prop_", konsep_cols)
+
+  # (3) Entropy pilihan pengecoh, dibagi batas teoretis log2(5)
+  entropy <- sapply(seq_along(id), function(i) {
+    salah <- which(resp_01_df[i, item_cols] == 0)
+    pil   <- toupper(trimws(as.character(unlist(resp_raw_df[i, item_cols[salah]]))))
+    pil   <- pil[!is.na(pil) & pil != ""]
+    if (length(pil) == 0) return(0)
+    p <- table(pil) / length(pil)
+    -sum(p * log2(p)) / log2(5)
+  })
+
+  feat <- cbind(f_opsi, prop, entropy = entropy)
+  rownames(feat) <- id
+  kelompok <- list(opsi = colnames(f_opsi), prop = colnames(prop), entropy = "entropy")
+
+  y2 <- factor(cdm_obj$y2[id], levels = c("Rendah", "Sedang", "Tinggi"))
+  tb <- table(y2)
+  cat(sprintf("Kondisi %s | N = %d | fitur = %d (opsi %d [%s], prop %d, entropy 1) | rentang [%.2f, %.2f]\n",
+      label_kondisi, nrow(feat), ncol(feat), length(kelompok$opsi), mode_opsi,
+      length(kelompok$prop), min(feat), max(feat)))
+  cat("  y2 deskriptif (label seluruh data):", paste(names(tb), tb, collapse = " | "), "\n")
+
+  list(feat_j1 = feat, kelompok = kelompok,
+       y1 = cdm_obj$y1[id, , drop = FALSE], y2 = y2,
+       imb_ratio_y2 = round(min(tb) / max(tb), 3))
+}
+
+cat(strrep("=", 60), "\nTAHAP 5 (REVISI): KONSTRUKSI FITUR INPUT ANN\n", strrep("=", 60), "\n\n", sep = "")
+fitur_A <- konstruksi_fitur(opt_A, resp_A, resp_raw_A, cdm_A, item_cols, konsep_cols,
+                            Q_item_aktif, label_kondisi = "A")
+fitur_B <- konstruksi_fitur(opt_B, resp_B, resp_raw_B, cdm_B, item_cols, konsep_cols,
+                            Q_item_aktif, label_kondisi = "B")
+cat("\nTAHAP 5 SELESAI — Siap ke TAHAP 6\n")
+```
+
+# TAHAP 6: ANN TRAINING
+# 6A. PEMBAGIAN LIPATAN NESTED CV — DIKUNCI
+```{r}
+# ============================================================
+# 6A PEMBAGIAN LIPATAN NESTED CV — DIKUNCI
+# ============================================================
+cat("--- 6A. Pembagian lipatan nested CV ---\n\n")
+id_B <- rownames(fitur_B$feat_j1)
+id_A <- rownames(fitur_A$feat_j1)
+stopifnot("Ada mahasiswa B yang tidak ada di A" = all(id_B %in% id_A))
+
+# Kategori penguasaan menurut dosen untuk 81 pola rating (selain itu = "Tidak")
+kat_rating <- setNames(as.character(gab$kategori_penguasaan_dosen), gab$id_asli)
+kat_strata <- ifelse(id_B %in% names(kat_rating), kat_rating[id_B], "Tidak")
+
+f_lipatan <- sprintf("LIPATAN_B_N%d_K%d_seed%d.rds", length(id_B), K_OUTER, SEED_UTAMA)
+if (file.exists(f_lipatan)) {
+  lipatan <- readRDS(f_lipatan)
+  stopifnot("Lipatan tersimpan tidak cocok dengan data" = identical(lipatan$id, id_B))
+  cat("✓ Lipatan dimuat dari", f_lipatan, "\n\n")
+} else {
+  set.seed(SEED_UTAMA + 600)
+  skor_B <- rowSums(resp_B[id_B, ])
+  strata <- cut(rank(skor_B, ties.method = "random"), K_OUTER, labels = FALSE)
+  # Urutan pembagian: kelompok rating dosen (Rendah/Sedang/Tinggi/Tidak),
+  # lalu kuintil skor total, lalu acak; kemudian dibagikan bergiliran 1..K
+  urutan <- order(kat_strata, strata, runif(length(id_B)))
+  fold   <- integer(length(id_B))
+  fold[urutan] <- rep(seq_len(K_OUTER), length.out = length(id_B))
+  lipatan <- data.frame(id = id_B, fold = fold, skor_total = skor_B,
+                        strata = strata, kat_rating = kat_strata)
+  saveRDS(lipatan, f_lipatan)
+  cat("✓ Lipatan baru dibuat dan dikunci di", f_lipatan, "\n\n")
+}
+
+fold_A <- setNames(ifelse(id_A %in% id_B, lipatan$fold[match(id_A, id_B)], 0L), id_A)
+id_uji     <- function(f) lipatan$id[lipatan$fold == f]
+id_latih_B <- function(f) lipatan$id[lipatan$fold != f]
+id_latih_A <- function(f) names(fold_A)[fold_A != f]
+
+for (f in seq_len(K_OUTER)) {
+  stopifnot(length(intersect(id_uji(f), id_latih_B(f))) == 0,
+            length(intersect(id_uji(f), id_latih_A(f))) == 0)
+}
+stopifnot(setequal(unlist(lapply(seq_len(K_OUTER), id_uji)), id_B),
+          !anyDuplicated(unlist(lapply(seq_len(K_OUTER), id_uji))))
+
+ringkas_lipatan <- do.call(rbind, lapply(seq_len(K_OUTER), function(f) data.frame(
+  Lipatan         = f,
+  N_uji           = length(id_uji(f)),
+  N_latih_B       = length(id_latih_B(f)),
+  N_latih_A       = length(id_latih_A(f)),
+  Rerata_skor_uji = round(mean(lipatan$skor_total[lipatan$fold == f]), 2))))
+print(ringkas_lipatan, row.names = FALSE)
+
+# Komposisi kategori dosen pada pola rating, per lipatan
+komposisi <- do.call(rbind, lapply(seq_len(K_OUTER), function(f) {
+  lat <- intersect(id_latih_B(f), names(kat_rating))
+  uji <- intersect(id_uji(f),     names(kat_rating))
+  data.frame(Lipatan = f,
+             Latih_Rendah = sum(kat_rating[lat] == "Rendah"),
+             Latih_Sedang = sum(kat_rating[lat] == "Sedang"),
+             Latih_Tinggi = sum(kat_rating[lat] == "Tinggi"),
+             Latih_Total  = length(lat),
+             Uji_Rendah   = sum(kat_rating[uji] == "Rendah"),
+             Uji_Sedang   = sum(kat_rating[uji] == "Sedang"),
+             Uji_Tinggi   = sum(kat_rating[uji] == "Tinggi"))
+}))
+cat("\nKomposisi pola rating dosen per lipatan:\n")
+print(komposisi, row.names = FALSE)
+stopifnot("Ada kategori dosen < 10 pola di data latih suatu lipatan" =
+            all(komposisi[, c("Latih_Rendah", "Latih_Sedang", "Latih_Tinggi")] >= 10))
+
+cat("\nSebaran y2 deskriptif per lipatan (INFORMASI saja, tidak dipakai):\n")
+print(round(prop.table(table(Lipatan = lipatan$fold,
+                             y2 = fitur_B$y2[match(lipatan$id, id_B)]), 1), 2))
+```
+# TAHAP 6B: FUNGSI NESTED CV 
+```{r}
+# ============================================================
+# TAHAP 6B : FUNGSI NESTED CV
+# ============================================================
+suppressPackageStartupMessages({ library(nnet); library(MASS); library(GA) })
+
+# ── 6B.0 Pengaturan Tahap 6 ─────────────────────────────────
+MODE_CEPAT  <- FALSE   # TRUE = uji coba singkat (grid kecil, iterasi sedikit)
+SKEMA_RQ2A  <- c("TANPA", "GRID", "RANDOM", "GA")
+CFG_DEFAULT <- list(size = 16, decay = 0)            # "tanpa optimasi" (setara 1L-16n lama)
+GRID_SIZE   <- if (MODE_CEPAT) c(4, 16)  else c(2, 4, 8, 16)
+GRID_DECAY  <- if (MODE_CEPAT) c(0, 0.1) else c(0, 0.001, 0.01, 0.1, 1)
+N_RANDOM    <- if (MODE_CEPAT) 3  else 20
+GA_POP      <- if (MODE_CEPAT) 4  else 10
+GA_ITER     <- if (MODE_CEPAT) 2  else 5
+MAXIT_NN    <- if (MODE_CEPAT) 100 else 500
+RENTANG_SIZE  <- c(2, 16)     # random search dan GA (size > 16 sangat lambat dengan 157 fitur)
+RENTANG_LOG10_DECAY <- c(-4, 0)
+# Kode singkat untuk nama file (path Windows maksimal 260 karakter)
+KODE_RUN <- paste0(ifelse(STRUKTUR_Q == "HIERARKI", "H", "NH"), "_",
+                   substr(GERBANG_S2, 1, 1), substr(BUKTI_KODE, 1, 1),
+                   if (identical(spek_cdm$kode_ni, "BUKTI_LANGSUNG")) "L" else "", "_",
+                   substr(unname(tools::md5sum(FILE_QMAT)), 1, 6))
+
+# ── 6B.1 Metrik ─────────────────────────────────────────────
+.as_int <- function(y) as.integer(factor(as.character(y), levels = LVL_Y2))
+
+qwk <- function(obs, pred) {                    # quadratic weighted kappa
+  K <- length(LVL_Y2)
+  O <- table(factor(.as_int(obs), 1:K), factor(.as_int(pred), 1:K))
+  W <- outer(1:K, 1:K, function(i, j) (i - j)^2 / (K - 1)^2)
+  E <- outer(rowSums(O), colSums(O)) / sum(O)
+  if (sum(W * E) == 0) return(NA_real_)
+  1 - sum(W * O) / sum(W * E)
+}
+f1_makro <- function(obs, pred) {
+  mean(sapply(LVL_Y2, function(k) {
+    tp <- sum(obs == k & pred == k); fp <- sum(obs != k & pred == k); fn <- sum(obs == k & pred != k)
+    if (tp == 0) return(0); 2 * tp / (2 * tp + fp + fn)
+  }))
+}
+mae_ordinal <- function(obs, pred) mean(abs(.as_int(obs) - .as_int(pred)))
+brier <- function(obs, prob) {
+  if (is.null(prob)) return(NA_real_)
+  Y <- nnet::class.ind(factor(as.character(obs), levels = LVL_Y2))
+  mean(rowSums((as.matrix(prob[, LVL_Y2]) - Y)^2))
+}
+ringkas_metrik <- function(obs, pred, prob = NULL) c(
+  QWK = qwk(obs, pred), F1_makro = f1_makro(obs, pred),
+  Akurasi = mean(as.character(obs) == as.character(pred)),
+  MAE = mae_ordinal(obs, pred), Brier = brier(obs, prob))
+
+# ── 6B.2 ANN (nnet) ─────────────────────────────────────────
+bobot_kelas <- function(y) {
+  tb <- table(factor(as.character(y), levels = LVL_Y2)); tb[tb == 0] <- NA
+  w  <- length(y) / (sum(!is.na(tb)) * tb)
+  as.numeric(w[as.character(y)])
+}
+latih_ann <- function(X, y, cfg, bobot = FALSE, seed = SEED_UTAMA) {
+  set.seed(seed)
+  Y <- nnet::class.ind(factor(as.character(y), levels = LVL_Y2))
+  w <- if (bobot) bobot_kelas(y) else rep(1, length(y))
+  nnet::nnet(x = as.matrix(X), y = Y, size = cfg$size, decay = cfg$decay,
+             softmax = TRUE, weights = w, maxit = MAXIT_NN,
+             MaxNWts = 100000, trace = FALSE)
+}
+prediksi_ann <- function(m, X) {
+  P <- predict(m, as.matrix(X), type = "raw"); colnames(P) <- LVL_Y2
+  list(prob = P, kelas = factor(LVL_Y2[max.col(P, ties.method = "first")], levels = LVL_Y2))
+}
+
+# ── 6B.3 Inner CV dan pemilihan hyperparameter (RQ2a) ───────
+lipat_dalam <- function(y, k) {                 # stratifikasi menurut label outer-train
+  lip <- integer(length(y))
+  for (kk in unique(as.character(y))) {
+    i <- which(as.character(y) == kk); lip[i] <- sample(rep(seq_len(k), length.out = length(i)))
+  }
+  lip
+}
+skor_cv_dalam <- function(X, y, cfg, bobot, lipat) {
+  mean(sapply(sort(unique(lipat)), function(j) {
+    tr <- lipat != j
+    m  <- latih_ann(X[tr, , drop = FALSE], y[tr], cfg, bobot)
+    qwk(y[!tr], prediksi_ann(m, X[!tr, , drop = FALSE])$kelas)
+  }), na.rm = TRUE)
+}
+pilih_cfg <- function(skema, X, y, bobot, lipat, seed) {
+  memo <- new.env()
+  nilai <- function(size, decay) {
+    size <- max(1, round(size)); key <- sprintf("%d_%.6g", size, decay)
+    if (is.null(memo[[key]])) memo[[key]] <- skor_cv_dalam(X, y, list(size = size, decay = decay), bobot, lipat)
+    memo[[key]]
+  }
+  if (skema == "TANPA") {
+    nilai(CFG_DEFAULT$size, CFG_DEFAULT$decay)
+  } else if (skema == "GRID") {
+    g <- expand.grid(size = GRID_SIZE, decay = GRID_DECAY)
+    for (i in seq_len(nrow(g))) nilai(g$size[i], g$decay[i])
+  } else if (skema == "RANDOM") {
+    set.seed(seed)
+    s <- sample(RENTANG_SIZE[1]:RENTANG_SIZE[2], N_RANDOM, replace = TRUE)
+    d <- 10^runif(N_RANDOM, RENTANG_LOG10_DECAY[1], RENTANG_LOG10_DECAY[2])
+    for (i in seq_len(N_RANDOM)) nilai(s[i], d[i])
+  } else if (skema == "GA") {
+    GA::ga(type = "real-valued",
+           fitness = function(p) { v <- nilai(p[1], 10^p[2]); if (is.na(v)) -1 else v },
+           lower = c(RENTANG_SIZE[1], RENTANG_LOG10_DECAY[1]),
+           upper = c(RENTANG_SIZE[2], RENTANG_LOG10_DECAY[2]),
+           popSize = GA_POP, maxiter = GA_ITER, seed = seed, monitor = FALSE)
+  } else stop("Skema tidak dikenal: ", skema)
+  kunci <- ls(memo); skor <- sapply(kunci, function(k) memo[[k]])
+  riwayat <- data.frame(size = as.integer(sub("_.*", "", kunci)),
+                        decay = as.numeric(sub(".*_", "", kunci)), skor_dalam = skor)
+  riwayat <- riwayat[order(-riwayat$skor_dalam, riwayat$size, -riwayat$decay), ]
+  if (skema == "TANPA") riwayat <- riwayat[1, , drop = FALSE]
+  list(cfg = list(size = riwayat$size[1], decay = riwayat$decay[1]),
+       skor_dalam = riwayat$skor_dalam[1], n_eval = nrow(riwayat), riwayat = riwayat)
+}
+
+# ── 6B.4 Label di dalam lipatan (CDM + cut-score dari data latih saja) ──
+label_fold <- function(f, kondisi) {
+  f_ck <- sprintf("FL_%s%d_%s.rds", kondisi, f, KODE_RUN)
+  if (file.exists(f_ck)) return(readRDS(f_ck))
+  r   <- if (kondisi == "B") resp_B else resp_A
+  o   <- if (kondisi == "B") opt_B  else opt_A
+  lat <- if (kondisi == "B") id_latih_B(f) else id_latih_A(f)
+  uji <- id_uji(f)
+  stopifnot("Irisan latih-uji tidak kosong" = length(intersect(lat, uji)) == 0)
+
+  m     <- kalibrasi_cdm(r[lat, ], o[lat, ], spek_cdm, konsep_cols, misc_cols, item_cols,
+                         sprintf("%s-f%d", kondisi, f), verbose = FALSE)
+  s_lat <- skor_cdm(m, r[lat, ], o[lat, ])
+  s_uji <- skor_cdm(m, r[uji, ], o[uji, ])          # parameter TETAP dari data latih
+  sm_lat <- setNames(as.numeric(s_lat$skor_misc), lat)
+  sm_uji <- setNames(as.numeric(s_uji$skor_misc), uji)
+
+  rat <- intersect(lat, names(kat_rating))           # pola rating di data latih SAJA
+  stopifnot("Pola rating uji ikut kalibrasi" = !any(rat %in% uji))
+  cut <- kalibrasi_cutoff(sm_lat[rat], kat_rating[rat])
+  if (!cut$ok) stop(sprintf("Cut-score gagal di %s lipatan %d: %s", kondisi, f, cut$pesan))
+
+  hasil <- list(kondisi = kondisi, fold = f, id_lat = lat, id_uji = uji, id_rating = rat,
+                y2_lat = terapkan_cutoff(cut, sm_lat), y2_uji = terapkan_cutoff(cut, sm_uji),
+                y1_lat = setNames(s_lat$y1, konsep_cols), y1_uji = setNames(s_uji$y1, konsep_cols),
+                skor_misc_uji = sm_uji,
+                cut = list(maks_rendah = cut$maks_rendah, maks_sedang = cut$maks_sedang,
+                           p = cut$p, n = cut$n))
+  rownames(hasil$y1_lat) <- lat; rownames(hasil$y1_uji) <- uji
+  saveRDS(hasil, f_ck)
+  hasil
+}
+
+# ── 6B.5 Baseline (Kondisi B) ───────────────────────────────
+.kelompok_profil <- function(y1) {
+  s <- rowSums(y1); factor(ifelse(s == ncol(y1), "semua", ifelse(s == 0, "none", "campuran")),
+                           levels = c("semua", "campuran", "none"))
+}
+.prob_dari_kelas <- function(kelas) nnet::class.ind(factor(as.character(kelas), levels = LVL_Y2))
+.paket_pred <- function(prob, kelas = NULL) {
+  if (is.null(kelas)) kelas <- factor(LVL_Y2[max.col(prob, ties.method = "first")], levels = LVL_Y2)
+  if (!is.null(prob)) colnames(prob) <- LVL_Y2
+  list(prob = prob, kelas = factor(as.character(kelas), levels = LVL_Y2))
+}
+.lengkapi_prob <- function(P, n) {                      # tambah kolom kelas yang tidak ada (peluang 0)
+  P <- as.matrix(P); out <- matrix(0, n, length(LVL_Y2), dimnames = list(NULL, LVL_Y2))
+  kol <- intersect(colnames(P), LVL_Y2); out[, kol] <- P[, kol]; out
+}
+jalankan_baseline <- function(LB, Xlat, Xuji, cut_obj) {
+  lat <- LB$id_lat; uji <- LB$id_uji; y <- LB$y2_lat; out <- list(); n <- length(uji)
+  y_ada <- droplevels(factor(as.character(y), levels = LVL_Y2))   # kelas yang benar-benar ada di data latih
+  maj <- names(which.max(table(y)))
+  p_maj <- .paket_pred(.prob_dari_kelas(rep(maj, n)))
+  aman <- function(nama, ekspr) tryCatch(ekspr, error = function(e) {
+    message(sprintf("  ⚠ baseline %s gagal (%s); diganti prediksi mayoritas", nama, conditionMessage(e)))
+    p_maj })
+
+  # (1) Kelas mayoritas
+  out$MAYORITAS <- p_maj
+
+  # (2) Regresi ordinal pada skor total (ukuran sirkularitas paling sederhana)
+  sk_lat <- rowSums(resp_B[lat, item_cols]); sk_uji <- rowSums(resp_B[uji, item_cols])
+  out$ORDINAL_SKOR <- aman("ORDINAL_SKOR", {
+    yo <- factor(as.character(y), levels = levels(y_ada), ordered = TRUE)
+    po <- MASS::polr(yo ~ sk, data = data.frame(sk = sk_lat), Hess = TRUE)
+    .paket_pred(.lengkapi_prob(predict(po, data.frame(sk = sk_uji), type = "probs"), n)) })
+
+  # (3) Profil Stage 1 -> y2 (modus per kelompok profil di data latih)
+  out$PROFIL_S1 <- aman("PROFIL_S1", {
+    g_lat <- .kelompok_profil(LB$y1_lat); g_uji <- .kelompok_profil(LB$y1_uji)
+    tab <- prop.table(table(g_lat, factor(as.character(y), levels = LVL_Y2)) + 1e-9, 1)
+    .paket_pred(tab[as.character(g_uji), , drop = FALSE]) })
+
+  # (4) Logistik multinomial berpenalti pada semua fitur (nnet tanpa lapisan tersembunyi)
+  out$MULTINOM <- aman("MULTINOM", {
+    set.seed(SEED_UTAMA)
+    mn <- nnet::nnet(as.matrix(Xlat), nnet::class.ind(factor(as.character(y), levels = LVL_Y2)),
+                     size = 0, skip = TRUE, softmax = TRUE, decay = 0.1,
+                     maxit = MAXIT_NN, MaxNWts = 100000, trace = FALSE)
+    .paket_pred(predict(mn, as.matrix(Xuji), type = "raw")) })
+
+  # (5) Random forest
+  if (requireNamespace("randomForest", quietly = TRUE)) out$RANDOM_FOREST <- aman("RANDOM_FOREST", {
+    set.seed(SEED_UTAMA)
+    rf <- randomForest::randomForest(x = Xlat, y = y_ada, ntree = 500)
+    .paket_pred(.lengkapi_prob(predict(rf, Xuji, type = "prob"), n)) })
+
+  # (6) Gradient boosting
+  if (requireNamespace("gbm", quietly = TRUE)) out$GRADIENT_BOOSTING <- aman("GRADIENT_BOOSTING", {
+    set.seed(SEED_UTAMA)
+    d_gb <- data.frame(y = y_ada, Xlat)
+    gb <- suppressWarnings(gbm::gbm(y ~ ., data = d_gb, distribution = "multinomial",
+                                    n.trees = 200, interaction.depth = 3, shrinkage = 0.05,
+                                    bag.fraction = 0.8, verbose = FALSE))
+    P <- suppressWarnings(predict(gb, data.frame(Xuji), n.trees = 200, type = "response")[, , 1, drop = FALSE])
+    P <- matrix(P, nrow = n, dimnames = list(NULL, levels(y_ada)))
+    .paket_pred(.lengkapi_prob(P, n)) })
+
+  # (7) Pemetaan Q langsung (RQ3d): jumlah kode dari pengecoh yang dipilih + cut-score lipatan
+  M_opsi <- mat_v2[colnames(opt_B), misc_cols]
+  n_man  <- rowSums((as.matrix(opt_B[uji, ]) %*% M_opsi) > 0)
+  out$PEMETAAN_Q <- .paket_pred(NULL, terapkan_cutoff(cut_obj, setNames(n_man / N_MISC, uji)))
+  out
+}
+
+# ── 6B.6 Satu lipatan lengkap ───────────────────────────────
+jalankan_fold <- function(f) {
+  f_ck <- sprintf("FH%d_%s%s.rds", f, KODE_RUN, if (MODE_CEPAT) "_C" else "")
+  if (file.exists(f_ck)) { cat("✓ Lipatan", f, "dimuat dari", f_ck, "\n"); return(readRDS(f_ck)) }
+  t0 <- Sys.time(); cat(sprintf("\n=== Lipatan %d/%d ===\n", f, K_OUTER))
+
+  LB <- label_fold(f, "B"); LA <- label_fold(f, "A"); cat("  label lipatan siap (CDM + cut-score dari data latih)\n")
+  uji <- LB$id_uji
+  stopifnot(identical(uji, LA$id_uji), length(intersect(uji, LB$id_lat)) == 0,
+            length(intersect(uji, LA$id_lat)) == 0)
+  y_ref <- LB$y2_uji                                    # rujukan bersama (keputusan 7)
+  cut_B <- list(maks_rendah = LB$cut$maks_rendah, maks_sedang = LB$cut$maks_sedang)
+
+  out <- list(fold = f, id_uji = uji, y_ref = y_ref, y_ref_A = LA$y2_uji,
+              y2_lama = cdm_B$y2[uji], cut_B = LB$cut, cut_A = LA$cut,
+              pred = list(), cfg = list(), skor_dalam = list(), n_eval = list(),
+              riwayat = list(), latih = list())
+
+  for (kond in c("B", "A")) {
+    L     <- if (kond == "B") LB else LA
+    Xall  <- if (kond == "B") fitur_B$feat_j1 else fitur_A$feat_j1
+    Xlat  <- Xall[L$id_lat, ]; ylat <- L$y2_lat; Xuji <- Xall[uji, ]
+    bobot <- kond == "A"
+    set.seed(SEED_UTAMA + 700 + f); lip <- lipat_dalam(ylat, K_INNER)
+    for (sk in SKEMA_RQ2A) {
+      pil <- pilih_cfg(sk, Xlat, ylat, bobot, lip, seed = SEED_UTAMA + f)
+      m   <- latih_ann(Xlat, ylat, pil$cfg, bobot)
+      key <- paste0("ANN_", sk, "_", kond)
+      out$pred[[key]]       <- prediksi_ann(m, Xuji)
+      out$cfg[[key]]        <- pil$cfg
+      out$skor_dalam[[key]] <- pil$skor_dalam
+      out$n_eval[[key]]     <- pil$n_eval
+      out$riwayat[[key]]    <- pil$riwayat
+      p_lat <- prediksi_ann(m, Xlat)
+      out$latih[[key]]      <- ringkas_metrik(ylat, p_lat$kelas, p_lat$prob)   # untuk cek overfitting
+      cat(sprintf("  %-14s size=%2d decay=%-7.4g QWK dalam=%.3f (%d konfigurasi)\n",
+                  key, pil$cfg$size, pil$cfg$decay, pil$skor_dalam, pil$n_eval))
+    }
+  }
+
+  # Baseline, ablation, uji permutasi, dan label lama: Kondisi B, konfigurasi GRID
+  Xlat <- fitur_B$feat_j1[LB$id_lat, ]; Xuji <- fitur_B$feat_j1[uji, ]; ylat <- LB$y2_lat
+  out$pred <- c(out$pred, jalankan_baseline(LB, Xlat, Xuji, cut_B))
+  cfg_g <- out$cfg$ANN_GRID_B
+
+  kel <- fitur_B$kelompok
+  bin_lat <- as.matrix(resp_B[LB$id_lat, item_cols]); bin_uji <- as.matrix(resp_B[uji, item_cols])
+  set_abl <- list(
+    TANPA_PROP    = list(lat = Xlat[, setdiff(colnames(Xlat), kel$prop)],    uji = Xuji[, setdiff(colnames(Xuji), kel$prop)]),
+    TANPA_ENTROPY = list(lat = Xlat[, setdiff(colnames(Xlat), kel$entropy)], uji = Xuji[, setdiff(colnames(Xuji), kel$entropy)]),
+    BIN_SAJA      = list(lat = cbind(bin_lat, Xlat[, c(kel$prop, kel$entropy)]),
+                         uji = cbind(bin_uji, Xuji[, c(kel$prop, kel$entropy)])))
+  for (a in names(set_abl)) {
+    m <- latih_ann(set_abl[[a]]$lat, ylat, cfg_g, FALSE)
+    out$pred[[paste0("ABLASI_", a)]] <- prediksi_ann(m, set_abl[[a]]$uji)
+  }
+
+  set.seed(SEED_UTAMA + 900 + f)
+  m <- latih_ann(Xlat, sample(ylat), cfg_g, FALSE)                    # label latih diacak
+  out$pred$PERMUTASI <- prediksi_ann(m, Xuji)
+
+  m <- latih_ann(Xlat, cdm_B$y2[LB$id_lat], cfg_g, FALSE)             # label seluruh data (cara lama)
+  out$pred$LABEL_LAMA <- prediksi_ann(m, Xuji)
+
+  out$durasi_menit <- round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1)
+  saveRDS(out, f_ck)
+  cat(sprintf("✓ Lipatan %d selesai (%.1f menit), tersimpan %s\n", f, out$durasi_menit, f_ck))
+  out
+}
+```
+
+
+# 6C. JALANKAN 5 LIPATAN UNTUK NESTED CV
+```{r}
+# ============================================================
+# 6C. JALANKAN SEMUA LIPATAN
+# ============================================================
+hasil_cv <- lapply(seq_len(K_OUTER), jalankan_fold)
+saveRDS(hasil_cv, sprintf("HCV_%s%s.rds", KODE_RUN, if (MODE_CEPAT) "_C" else ""))
+cat("\n✓ Nested CV selesai untuk", K_OUTER, "lipatan\n")
+```
+
+
+```{r}
+#Fungsi ini berguna agar langkah 6C tidak harus diulang setiap menjalankan kode
+hasil_cv <- readRDS("HCV_NH_SM_5fbf40.rds")
+```
+
+
+# TAHAP 6D (REVISI): EVALUASI AGREGAT NESTED CV
+```{r}
+# ============================================================
+# TAHAP 6D (REVISI): EVALUASI AGREGAT NESTED CV
+# Semua angka kinerja berasal dari prediksi OUT-OF-FOLD:
+# setiap mahasiswa Kondisi B diprediksi tepat sekali, oleh model
+# yang dilatih tanpa dirinya, terhadap label rujukan yang juga
+# dihitung tanpa dirinya (CDM + cut-score dari data latih).
+#
+# Butuh: hasil_cv (6C), fungsi metrik 6B (qwk, f1_makro, mae_ordinal,
+#        brier, ringkas_metrik), label_fold(), LVL_Y2, resp_B,
+#        item_cols, konsep_cols, cdm_B, SEED_UTAMA, K_OUTER, KODE_RUN
+# ============================================================
+cat(strrep("=", 60), "\nTAHAP 6D: EVALUASI AGREGAT NESTED CV\n", strrep("=", 60), "\n\n", sep = "")
+
+# ── 6D.0 Pengaturan ─────────────────────────────────────────
+N_BOOT      <- 2000        # replikasi bootstrap untuk CI 95%
+SKEMA_UTAMA <- "GRID"      # DITETAPKAN SEBELUM melihat hasil: model utama = skema GRID.
+                           # Skema lain dilaporkan sebagai perbandingan RQ2a, tidak dipilih
+                           # berdasarkan kinerja uji (menghindari seleksi pada data uji).
+KUNCI_UTAMA <- paste0("ANN_", SKEMA_UTAMA, "_B")
+
+# ── 6D.1 Kumpulkan prediksi out-of-fold ─────────────────────
+stopifnot("hasil_cv harus berisi semua lipatan" = length(hasil_cv) == K_OUTER)
+id_oof    <- unlist(lapply(hasil_cv, `[[`, "id_uji"))
+fold_oof  <- rep(seq_along(hasil_cv), sapply(hasil_cv, function(h) length(h$id_uji)))
+y_ref     <- factor(unlist(lapply(hasil_cv, function(h) as.character(h$y_ref))), levels = LVL_Y2)
+y_ref_A   <- factor(unlist(lapply(hasil_cv, function(h) as.character(h$y_ref_A))), levels = LVL_Y2)
+y2_lama   <- factor(unlist(lapply(hasil_cv, function(h) as.character(h$y2_lama))), levels = LVL_Y2)
+stopifnot("Ada mahasiswa diprediksi lebih dari sekali" = !anyDuplicated(id_oof))
+names(y_ref) <- names(y_ref_A) <- names(y2_lama) <- id_oof
+
+kunci_model <- names(hasil_cv[[1]]$pred)
+oof <- lapply(setNames(kunci_model, kunci_model), function(k) {
+  kelas <- factor(unlist(lapply(hasil_cv, function(h) as.character(h$pred[[k]]$kelas))), levels = LVL_Y2)
+  ada_prob <- !is.null(hasil_cv[[1]]$pred[[k]]$prob)
+  prob <- if (ada_prob) do.call(rbind, lapply(hasil_cv, function(h) h$pred[[k]]$prob[, LVL_Y2, drop = FALSE])) else NULL
+  if (!is.null(prob)) rownames(prob) <- id_oof
+  list(kelas = setNames(kelas, id_oof), prob = prob)
+})
+cat(sprintf("✓ Prediksi out-of-fold: %d mahasiswa, %d lipatan, %d model\n\n",
+            length(id_oof), length(hasil_cv), length(oof)))
+
+# ── 6D.2 Metrik dan bootstrap ───────────────────────────────
+akurasi_berdekatan <- function(obs, pred) mean(abs(.as_int(obs) - .as_int(pred)) <= 1)
+
+metrik_lengkap <- function(obs, pred, prob = NULL) c(
+  ringkas_metrik(obs, pred, prob), Akurasi_berdekatan = akurasi_berdekatan(obs, pred))
+
+boot_ci <- function(obs, pred, prob = NULL, fungsi = qwk, B = N_BOOT, seed = SEED_UTAMA + 1000) {
+  set.seed(seed); n <- length(obs)
+  v <- replicate(B, { i <- sample.int(n, n, replace = TRUE)
+    if (is.null(prob)) fungsi(obs[i], pred[i]) else fungsi(obs[i], prob[i, , drop = FALSE]) })
+  quantile(v, c(.025, .975), na.rm = TRUE)
+}
+boot_selisih <- function(obs, pred1, pred2, fungsi = qwk, B = N_BOOT, seed = SEED_UTAMA + 2000) {
+  set.seed(seed); n <- length(obs)
+  d <- replicate(B, { i <- sample.int(n, n, replace = TRUE)
+    fungsi(obs[i], pred1[i]) - fungsi(obs[i], pred2[i]) })
+  c(Selisih = fungsi(obs, pred1) - fungsi(obs, pred2),
+    CI_bawah = unname(quantile(d, .025, na.rm = TRUE)),
+    CI_atas  = unname(quantile(d, .975, na.rm = TRUE)))
+}
+tabel_model <- function(keys, obs = y_ref, subset = NULL) {
+  do.call(rbind, lapply(keys, function(k) {
+    i <- if (is.null(subset)) seq_along(obs) else which(names(obs) %in% subset)
+    o <- obs[i]; p <- oof[[k]]$kelas[i]; pr <- if (is.null(oof[[k]]$prob)) NULL else oof[[k]]$prob[i, , drop = FALSE]
+    m  <- metrik_lengkap(o, p, pr)
+    ci <- boot_ci(o, p)
+    data.frame(Model = k, N = length(o), QWK = round(m["QWK"], 3),
+               QWK_CI95 = sprintf("[%.3f, %.3f]", ci[1], ci[2]),
+               F1_makro = round(m["F1_makro"], 3), Akurasi = round(m["Akurasi"], 3),
+               Akurasi_berdekatan = round(m["Akurasi_berdekatan"], 3),
+               MAE = round(m["MAE"], 3), Brier = round(m["Brier"], 3), row.names = NULL)
+  }))
+}
+
+# ── 6D.3 RQ2a: empat skema optimasi (Kondisi A dan B) ───────
+cat("=== 6D.3 RQ2a: empat skema optimasi hyperparameter ===\n")
+kunci_ann <- grep("^ANN_", kunci_model, value = TRUE)
+tab_rq2a  <- tabel_model(kunci_ann)
+tab_rq2a$Konfigurasi_per_lipatan <- sapply(tab_rq2a$Model, function(k)
+  paste(sapply(hasil_cv, function(h) sprintf("%d/%.3g", h$cfg[[k]]$size, h$cfg[[k]]$decay)), collapse = "; "))
+tab_rq2a$Rerata_konfigurasi_dievaluasi <- sapply(tab_rq2a$Model, function(k)
+  round(mean(sapply(hasil_cv, function(h) h$n_eval[[k]])), 1))
+tab_rq2a$QWK_dalam_rerata <- sapply(tab_rq2a$Model, function(k)
+  round(mean(sapply(hasil_cv, function(h) h$skor_dalam[[k]])), 3))
+print(tab_rq2a, row.names = FALSE)
+
+cat("\nSelisih QWK tiap skema terhadap TANPA optimasi (bootstrap berpasangan):\n")
+sel_rq2a <- do.call(rbind, lapply(c("B", "A"), function(kd) do.call(rbind, lapply(c("GRID", "RANDOM", "GA"), function(s) {
+  k1 <- paste0("ANN_", s, "_", kd); k0 <- paste0("ANN_TANPA_", kd)
+  data.frame(Kondisi = kd, Skema = s, t(round(boot_selisih(y_ref, oof[[k1]]$kelas, oof[[k0]]$kelas), 3)))
+}))))
+print(sel_rq2a, row.names = FALSE)
+
+# ── 6D.4 RQ3b: Kondisi A vs B (mahasiswa uji dan label rujukan sama) ──
+cat("\n=== 6D.4 RQ3b: Kondisi A vs B ===\n")
+rq3b <- do.call(rbind, lapply(SKEMA_RQ2A, function(s) {
+  pA <- oof[[paste0("ANN_", s, "_A")]]$kelas; pB <- oof[[paste0("ANN_", s, "_B")]]$kelas
+  bA <- pA == y_ref; bB <- pB == y_ref
+  n10 <- sum(bA & !bB); n01 <- sum(!bA & bB)                  # hanya A benar / hanya B benar
+  p_mc <- if (n10 + n01 > 0) binom.test(n10, n10 + n01)$p.value else NA
+  sl <- boot_selisih(y_ref, pA, pB)
+  data.frame(Skema = s, Akurasi_A = round(mean(bA), 3), Akurasi_B = round(mean(bB), 3),
+             Hanya_A_benar = n10, Hanya_B_benar = n01, McNemar_exact_p = signif(p_mc, 3),
+             QWK_A_minus_B = round(sl["Selisih"], 3),
+             CI95 = sprintf("[%.3f, %.3f]", sl["CI_bawah"], sl["CI_atas"]))
+}))
+print(rq3b, row.names = FALSE)
+cat("Pelengkap: kesepakatan label rujukan A vs B pada mahasiswa uji yang sama:",
+    round(mean(y_ref_A == y_ref), 3), "| QWK =", round(qwk(y_ref, y_ref_A), 3), "\n")
+
+# ── 6D.5 Baseline: model utama vs pembanding ────────────────
+cat("\n=== 6D.5 Model utama (", KUNCI_UTAMA, ") vs baseline ===\n", sep = "")
+kunci_base <- intersect(c("MAYORITAS", "ORDINAL_SKOR", "PROFIL_S1", "MULTINOM",
+                          "RANDOM_FOREST", "GRADIENT_BOOSTING", "PEMETAAN_Q"), kunci_model)
+tab_base <- tabel_model(c(KUNCI_UTAMA, kunci_base))
+tab_base$Selisih_QWK_utama_minus_model <- c(NA, sapply(kunci_base, function(k) {
+  s <- boot_selisih(y_ref, oof[[KUNCI_UTAMA]]$kelas, oof[[k]]$kelas)
+  sprintf("%.3f [%.3f, %.3f]", s["Selisih"], s["CI_bawah"], s["CI_atas"])
+}))
+print(tab_base, row.names = FALSE)
+
+# ── 6D.6 Ablation ───────────────────────────────────────────
+cat("\n=== 6D.6 Ablation (konfigurasi GRID, Kondisi B) ===\n")
+kunci_abl <- grep("^ABLASI_", kunci_model, value = TRUE)
+tab_abl <- tabel_model(c("ANN_GRID_B", kunci_abl))
+tab_abl$Selisih_QWK_vs_lengkap <- c(NA, sapply(kunci_abl, function(k) {
+  s <- boot_selisih(y_ref, oof[[k]]$kelas, oof$ANN_GRID_B$kelas)
+  sprintf("%.3f [%.3f, %.3f]", s["Selisih"], s["CI_bawah"], s["CI_atas"])
+}))
+print(tab_abl, row.names = FALSE)
+
+# ── 6D.7 Pengaman kebocoran: uji permutasi ──────────────────
+cat("\n=== 6D.7 Uji permutasi (label latih diacak) ===\n")
+tab_perm <- tabel_model("PERMUTASI")
+print(tab_perm, row.names = FALSE)
+cat(if (abs(tab_perm$QWK) < 0.1) "✓ QWK mendekati 0: tidak ada jalur kebocoran label ke data uji\n"
+    else "⚠ QWK permutasi jauh dari 0: periksa kemungkinan kebocoran\n")
+
+# ── 6D.8 Besarnya kebocoran desain lama ─────────────────────
+cat("\n=== 6D.8 Besarnya kebocoran desain lama ===\n")
+cat(sprintf("(a) Label uji seluruh data vs label uji di dalam lipatan: sama %.1f%% | QWK = %.3f\n",
+            100 * mean(y2_lama == y_ref), qwk(y_ref, y2_lama)))
+m_lama_lama <- metrik_lengkap(y2_lama, oof$LABEL_LAMA$kelas, oof$LABEL_LAMA$prob)
+m_lama_ref  <- metrik_lengkap(y_ref,   oof$LABEL_LAMA$kelas, oof$LABEL_LAMA$prob)
+m_baru      <- metrik_lengkap(y_ref,   oof$ANN_GRID_B$kelas, oof$ANN_GRID_B$prob)
+tab_bocor <- data.frame(
+  Skenario = c("Cara lama: dilatih & dinilai dgn label seluruh data",
+               "Model cara lama, dinilai dgn label di dalam lipatan",
+               "Cara baru: dilatih & dinilai dgn label di dalam lipatan"),
+  QWK = round(c(m_lama_lama["QWK"], m_lama_ref["QWK"], m_baru["QWK"]), 3),
+  Akurasi = round(c(m_lama_lama["Akurasi"], m_lama_ref["Akurasi"], m_baru["Akurasi"]), 3),
+  F1_makro = round(c(m_lama_lama["F1_makro"], m_lama_ref["F1_makro"], m_baru["F1_makro"]), 3))
+print(tab_bocor, row.names = FALSE)
+cat("(b) Selisih baris 1 dan 3 = perkiraan penggelembungan kinerja akibat kebocoran label.\n")
+
+# ── 6D.9 Overfitting: kinerja latih vs uji per lipatan ──────
+cat("\n=== 6D.9 Overfitting: latih vs uji (rerata antarlipatan) ===\n")
+tab_over <- do.call(rbind, lapply(kunci_ann, function(k) {
+  lat <- sapply(hasil_cv, function(h) h$latih[[k]]["QWK"])
+  uji <- sapply(hasil_cv, function(h) qwk(h$y_ref, h$pred[[k]]$kelas))
+  data.frame(Model = k, QWK_latih = round(mean(lat), 3), QWK_uji = round(mean(uji), 3),
+             Selisih = round(mean(lat) - mean(uji), 3), SD_uji_antarlipatan = round(sd(uji), 3))
+}))
+print(tab_over, row.names = FALSE)
+
+# ── 6D.10 Subkelompok skor total 12-18 ──────────────────────
+cat("\n=== 6D.10 Subkelompok skor total 12-18 ===\n")
+skor_oof <- rowSums(resp_B[id_oof, item_cols]); names(skor_oof) <- id_oof
+id_tengah <- id_oof[skor_oof >= 12 & skor_oof <= 18]
+tab_tengah <- tabel_model(intersect(c(KUNCI_UTAMA, "ORDINAL_SKOR", "PROFIL_S1",
+                                      "RANDOM_FOREST", "GRADIENT_BOOSTING"), kunci_model),
+                          subset = id_tengah)
+print(tab_tengah, row.names = FALSE)
+
+# ── 6D.11 y1: stabilitas penguasaan atribut dengan parameter tetap ──
+cat("\n=== 6D.11 y1: CDM parameter tetap (data latih) vs CDM seluruh data, pada mahasiswa uji ===\n")
+y1_tetap <- do.call(rbind, lapply(seq_len(K_OUTER), function(f) label_fold(f, "B")$y1_uji))
+y1_penuh <- as.matrix(cdm_B$y1[rownames(y1_tetap), ])
+tab_y1 <- data.frame(Atribut = konsep_cols,
+  Sepakat = round(colMeans(as.matrix(y1_tetap) == y1_penuh), 3),
+  Kappa = round(sapply(seq_along(konsep_cols), function(j) {
+    t <- table(factor(y1_tetap[, j], 0:1), factor(y1_penuh[, j], 0:1)); po <- sum(diag(t)) / sum(t)
+    pe <- sum(rowSums(t) * colSums(t)) / sum(t)^2; (po - pe) / (1 - pe) }), 3))
+print(tab_y1, row.names = FALSE)
+
+# ── 6D.12 Objek evaluasi untuk Shiny (struktur sama dengan eval_*_shiny lama) ──
+buat_eval_shiny <- function(k) {
+  p <- oof[[k]]
+  cm <- caret::confusionMatrix(p$kelas, y_ref)
+  roc_list <- lapply(setNames(LVL_Y2, LVL_Y2), function(kl)
+    tryCatch(pROC::roc(as.integer(y_ref == kl), p$prob[, kl], quiet = TRUE), error = function(e) NULL))
+  list(cm = cm, roc_list = roc_list,
+       auc_vals = sapply(roc_list, function(r) if (is.null(r)) NA else as.numeric(pROC::auc(r))),
+       metrik = metrik_lengkap(y_ref, p$kelas, p$prob), ci_qwk = boot_ci(y_ref, p$kelas),
+       model = k, sumber = "prediksi out-of-fold nested CV")
+}
+eval_B_cv <- buat_eval_shiny(KUNCI_UTAMA)
+eval_A_cv <- buat_eval_shiny(sub("_B$", "_A", KUNCI_UTAMA))
+
+# ── 6D.12b Analisis sensitivitas (opsi B): skema dipilih oleh inner CV ──
+# Di setiap lipatan dipilih skema dengan QWK DALAM tertinggi (seri -> GRID
+# didahulukan). Keputusan tiap lipatan tidak melihat data uji lipatan itu,
+# sehingga kinerja prosedur ini dievaluasi tanpa bias seleksi.
+cat("\n=== 6D.12b Sensitivitas: pemilihan skema lewat inner CV (opsi B) ===\n")
+urutan_skema <- unique(c(SKEMA_UTAMA, SKEMA_RQ2A))
+sens_B <- lapply(c("B", "A"), function(kd) {
+  pilih <- sapply(hasil_cv, function(h) {
+    s <- sapply(urutan_skema, function(sk) h$skor_dalam[[paste0("ANN_", sk, "_", kd)]])
+    urutan_skema[which.max(s)] })
+  kelas <- factor(unlist(lapply(seq_along(hasil_cv), function(f)
+    as.character(hasil_cv[[f]]$pred[[paste0("ANN_", pilih[f], "_", kd)]]$kelas))), levels = LVL_Y2)
+  prob  <- do.call(rbind, lapply(seq_along(hasil_cv), function(f)
+    hasil_cv[[f]]$pred[[paste0("ANN_", pilih[f], "_", kd)]]$prob[, LVL_Y2, drop = FALSE]))
+  names(kelas) <- id_oof; rownames(prob) <- id_oof
+  list(kondisi = kd, skema_per_lipatan = pilih, kelas = kelas, prob = prob)
+})
+names(sens_B) <- c("B", "A")
+oof$SELEKSI_INNER_B <- sens_B$B[c("kelas", "prob")]
+oof$SELEKSI_INNER_A <- sens_B$A[c("kelas", "prob")]
+for (kd in c("B", "A"))
+  cat(sprintf("Kondisi %s, skema terpilih per lipatan: %s\n", kd,
+              paste(sens_B[[kd]]$skema_per_lipatan, collapse = ", ")))
+tab_sens <- tabel_model(c(KUNCI_UTAMA, "SELEKSI_INNER_B", sub("_B$", "_A", KUNCI_UTAMA), "SELEKSI_INNER_A"))
+tab_sens$Selisih_QWK_vs_model_utama <- c(NA,
+  { s <- boot_selisih(y_ref, oof$SELEKSI_INNER_B$kelas, oof[[KUNCI_UTAMA]]$kelas)
+    sprintf("%.3f [%.3f, %.3f]", s["Selisih"], s["CI_bawah"], s["CI_atas"]) },
+  NA,
+  { kA <- sub("_B$", "_A", KUNCI_UTAMA)
+    s <- boot_selisih(y_ref, oof$SELEKSI_INNER_A$kelas, oof[[kA]]$kelas)
+    sprintf("%.3f [%.3f, %.3f]", s["Selisih"], s["CI_bawah"], s["CI_atas"]) })
+print(tab_sens, row.names = FALSE)
+cat("Bila CI selisih memuat 0, pilihan model utama (", SKEMA_UTAMA,
+    ") tidak mengubah kesimpulan kinerja CDNN.\n", sep = "")
+
+# ── 6D.13 Simpan semua hasil evaluasi ───────────────────────
+saveRDS(list(id_oof = id_oof, fold_oof = fold_oof, y_ref = y_ref, y_ref_A = y_ref_A,
+             y2_lama = y2_lama, oof = oof, SKEMA_UTAMA = SKEMA_UTAMA,
+             rq2a = tab_rq2a, rq2a_selisih = sel_rq2a, rq3b = rq3b, baseline = tab_base,
+             ablasi = tab_abl, permutasi = tab_perm, kebocoran = tab_bocor,
+             overfitting = tab_over, subkelompok_12_18 = tab_tengah, y1 = tab_y1,
+             sensitivitas_B = tab_sens, skema_inner = lapply(sens_B, `[[`, "skema_per_lipatan"),
+             eval_A = eval_A_cv, eval_B = eval_B_cv),
+        sprintf("EVAL6D_%s.rds", KODE_RUN))
+cat(sprintf("\n✓ Evaluasi tersimpan: EVAL6D_%s.rds\n", KODE_RUN))
+```
+
+# 6E (REVISI): RQ3c DAN RQ3d
+```{r}
+# ============================================================
+# 6E (REVISI): RQ3c DAN RQ3d
+# ============================================================
+cat(strrep("=", 60), "\n6E: RQ3c DAN RQ3d\n", strrep("=", 60), "\n\n", sep = "")
+
+# ── 6E.0 Pengaturan file (SESUAIKAN bila berbeda) ───────────
+FILE_RATING_RQ3C  <- "Rating_Dosen_RQ3c.xlsx"
+SHEET_RATING_RQ3C <- "Sheet2"
+KOLOM_ID_RATING   <- "ID"                                # kode instrumen
+KOLOM_RATER_RQ3C  <- c("Rater1", "Rater2", "Rater3")
+FILE_CROSSWALK    <- "crosswalk_100.csv"                 # kode_instrumen, id_asli, status
+STATUS_VALID      <- "VALID_B"
+N_BOOT_6E         <- 2000
+stopifnot("Jalankan 6D-tambahan dulu" = !is.null(oof$PEMETAAN_Q_ADIL))
+
+# ── 6E.1 Baca rating dosen dan konsensus ────────────────────
+rating_rq3c_raw <- as.data.frame(readxl::read_excel(FILE_RATING_RQ3C, sheet = SHEET_RATING_RQ3C))
+stopifnot("Kolom ID/rater tidak ditemukan di file rating" =
+            all(c(KOLOM_ID_RATING, KOLOM_RATER_RQ3C) %in% names(rating_rq3c_raw)))
+
+parse_kode <- function(x) {
+  if (is.na(x) || trimws(x) == "" || toupper(trimws(x)) == "TIDAK ADA") return(character(0))
+  k <- toupper(trimws(strsplit(as.character(x), "[,;]")[[1]])); k <- k[k != ""]
+  tidak_dikenal <- setdiff(k, misc_cols)
+  if (length(tidak_dikenal)) warning("Kode tidak dikenal diabaikan: ", paste(tidak_dikenal, collapse = ", "))
+  unique(intersect(k, misc_cols))
+}
+ke_matriks <- function(daftar) t(vapply(daftar, function(s) as.integer(misc_cols %in% s), integer(length(misc_cols))))
+
+mat_rater <- lapply(KOLOM_RATER_RQ3C, function(rc) {
+  m <- ke_matriks(lapply(rating_rq3c_raw[[rc]], parse_kode))
+  dimnames(m) <- list(as.character(rating_rq3c_raw[[KOLOM_ID_RATING]]), misc_cols); m })
+names(mat_rater) <- KOLOM_RATER_RQ3C
+mat_konsensus <- (Reduce(`+`, mat_rater) >= 2) * 1L                   # mayoritas >= 2 dari 3
+
+# ── 6E.2 Crosswalk ke ID mahasiswa, filter Kondisi B ────────
+crosswalk <- read.csv(FILE_CROSSWALK, stringsAsFactors = FALSE)
+cw_valid  <- crosswalk[crosswalk$status == STATUS_VALID, ]
+cw_valid  <- cw_valid[as.character(cw_valid$kode_instrumen) %in% rownames(mat_konsensus), ]
+id_rq3    <- as.character(cw_valid$id_asli)
+kode_rq3  <- as.character(cw_valid$kode_instrumen)
+stopifnot("Ada ID rating yang tidak ada di Kondisi B" = all(id_rq3 %in% id_oof),
+          !anyDuplicated(id_rq3))
+cat(sprintf("✓ Pola yang dianalisis: %d (dari %d pola yang dinilai dosen)\n\n",
+            length(id_rq3), nrow(rating_rq3c_raw)))
+
+D <- mat_konsensus[kode_rq3, , drop = FALSE]; rownames(D) <- id_rq3   # konsensus dosen
+R <- lapply(mat_rater, function(m) { x <- m[kode_rq3, , drop = FALSE]; rownames(x) <- id_rq3; x })
+
+# ── Kode dari CDM (komponen CDNN) dan pemetaan langsung ─────
+C <- as.matrix(cdm_B$misc_prob[id_rq3, misc_cols]); mode(C) <- "integer"         # kode final (MANIFES)
+M_opsi_B <- mat_v2[colnames(opt_B), misc_cols]
+P <- ((as.matrix(opt_B[id_rq3, ]) %*% M_opsi_B) > 0) * 1L                        # pemetaan langsung
+dimnames(P) <- dimnames(C)
+
+# ── Fungsi metrik tingkat kode (gabungan semua sel mahasiswa x kode) ──
+kappa_biner <- function(a, b) {
+  a <- as.vector(a); b <- as.vector(b); po <- mean(a == b)
+  pe <- mean(a) * mean(b) + (1 - mean(a)) * (1 - mean(b))
+  if (pe == 1) return(NA_real_); (po - pe) / (1 - pe)
+}
+metrik_kode <- function(model, rujukan) {
+  tp <- sum(model == 1 & rujukan == 1); fp <- sum(model == 1 & rujukan == 0)
+  fn <- sum(model == 0 & rujukan == 1); tn <- sum(model == 0 & rujukan == 0)
+  pres <- if (tp + fp > 0) tp / (tp + fp) else NA; rec <- if (tp + fn > 0) tp / (tp + fn) else NA
+  c(Kappa = kappa_biner(model, rujukan), Presisi = pres, Recall = rec,
+    Specificity = tn / (tn + fp), F1 = if (is.na(pres) || is.na(rec) || pres + rec == 0) NA else 2 * pres * rec / (pres + rec),
+    Rerata_kode_model = mean(rowSums(model)), Rerata_kode_dosen = mean(rowSums(rujukan)))
+}
+boot_kode <- function(A, B, rujukan, nama = "Kappa", B_n = N_BOOT_6E, seed = SEED_UTAMA + 3000) {
+  set.seed(seed); n <- nrow(rujukan)
+  d <- replicate(B_n, { i <- sample.int(n, n, replace = TRUE)
+    metrik_kode(A[i, , drop = FALSE], rujukan[i, , drop = FALSE])[nama] -
+    metrik_kode(B[i, , drop = FALSE], rujukan[i, , drop = FALSE])[nama] })
+  c(Selisih = unname(metrik_kode(A, rujukan)[nama] - metrik_kode(B, rujukan)[nama]),
+    CI_bawah = unname(quantile(d, .025, na.rm = TRUE)), CI_atas = unname(quantile(d, .975, na.rm = TRUE)))
+}
+boot_ci_kode <- function(A, rujukan, nama = "Kappa", B_n = N_BOOT_6E, seed = SEED_UTAMA + 3100) {
+  set.seed(seed); n <- nrow(rujukan)
+  v <- replicate(B_n, { i <- sample.int(n, n, replace = TRUE)
+    metrik_kode(A[i, , drop = FALSE], rujukan[i, , drop = FALSE])[nama] })
+  quantile(v, c(.025, .975), na.rm = TRUE)
+}
+
+# ============================================================
+# RQ3c. KESEPAKATAN CDNN DENGAN PENILAIAN DOSEN
+# ============================================================
+cat("=== RQ3c.1 Reliabilitas antardosen ===\n")
+fleiss <- irr::kappam.fleiss(cbind(as.vector(R[[1]]), as.vector(R[[2]]), as.vector(R[[3]])))
+cat(sprintf("Fleiss' kappa (3 dosen, %d sel mahasiswa x kode): %.3f (p = %s)\n",
+            length(R[[1]]), fleiss$value, format.pval(fleiss$p.value, digits = 3)))
+pasang <- combn(names(R), 2)
+cat("Cohen's kappa per pasangan dosen:\n")
+for (j in seq_len(ncol(pasang)))
+  cat(sprintf("  %s vs %s: %.3f\n", pasang[1, j], pasang[2, j], kappa_biner(R[[pasang[1, j]]], R[[pasang[2, j]]])))
+cat(sprintf("Rerata kode per mahasiswa, konsensus dosen: %.2f\n\n", mean(rowSums(D))))
+
+cat("=== RQ3c.2 Tingkat kode: CDM (komponen CDNN) vs konsensus dosen ===\n")
+m_C <- metrik_kode(C, D); ci_C <- boot_ci_kode(C, D)
+print(round(m_C, 3))
+cat(sprintf("Kappa CI 95%%: [%.3f, %.3f]\n", ci_C[1], ci_C[2]))
+cat("Kesepakatan CDM dengan tiap dosen (pembanding terhadap Fleiss antardosen):\n")
+for (r in names(R)) cat(sprintf("  CDM vs %s: %.3f\n", r, kappa_biner(C, R[[r]])))
+
+cat("\nKappa per kode (kode yang muncul >= 5 kali pada dosen atau CDM):\n")
+per_kode <- do.call(rbind, lapply(misc_cols, function(k) {
+  n_d <- sum(D[, k]); n_c <- sum(C[, k]); n_p <- sum(P[, k])
+  if (max(n_d, n_c) < 5) return(NULL)
+  data.frame(Kode = k, N_dosen = n_d, N_CDM = n_c, N_pemetaan = n_p,
+             Kappa_CDM = round(kappa_biner(C[, k], D[, k]), 3),
+             Kappa_pemetaan = round(kappa_biner(P[, k], D[, k]), 3))
+}))
+print(per_kode, row.names = FALSE)
+
+cat("\n=== RQ3c.3 Tingkat kategori: kategori CDNN vs kategori dosen ===\n")
+cut_cdnn <- cdm_B$cutoff
+kategori_dari_kode <- function(n) factor(ifelse(n <= cut_cdnn$maks_rendah, "Rendah",
+                                         ifelse(n <= cut_cdnn$maks_sedang, "Sedang", "Tinggi")), levels = LVL_Y2)
+kat_dosen <- setNames(kategori_dari_kode(rowSums(D)), id_rq3)
+kat_cdnn  <- oof[[KUNCI_UTAMA]]$kelas[id_rq3]
+cat(sprintf("Ambang yang dipakai untuk kategori dosen (sama dengan CDNN): Rendah 0-%d | Sedang %d-%d | Tinggi >= %d kode\n",
+            cut_cdnn$maks_rendah, cut_cdnn$maks_rendah + 1, cut_cdnn$maks_sedang, cut_cdnn$maks_sedang + 1))
+print(table(Dosen = kat_dosen, CDNN = kat_cdnn))
+ci_kat <- boot_ci(kat_dosen, kat_cdnn)
+cat(sprintf("QWK dosen vs CDNN: %.3f [%.3f, %.3f] | akurasi %.3f\n\n",
+            qwk(kat_dosen, kat_cdnn), ci_kat[1], ci_kat[2], mean(kat_dosen == kat_cdnn)))
+
+```
+
+ RQ3d. CDNN vs PEMETAAN LANGSUNG Q-MATRIX
+```{r}
+# ============================================================
+# RQ3d. CDNN vs PEMETAAN LANGSUNG Q-MATRIX
+# ============================================================
+cat("=== RQ3d(a) Terhadap label rujukan CDM, 483 mahasiswa (out-of-fold) ===\n")
+metrik_per_kelas <- function(obs, pred) {
+  do.call(rbind, lapply(LVL_Y2, function(k) {
+    tp <- sum(obs == k & pred == k); fp <- sum(obs != k & pred == k)
+    fn <- sum(obs == k & pred != k); tn <- sum(obs != k & pred != k)
+    pr <- if (tp + fp > 0) tp / (tp + fp) else NA; rc <- tp / (tp + fn)
+    data.frame(Kelas = k, Presisi = pr, Recall = rc, Specificity = tn / (tn + fp),
+               F1 = if (is.na(pr) || pr + rc == 0) 0 else 2 * pr * rc / (pr + rc))
+  }))
+}
+tab_rq3d_a <- do.call(rbind, lapply(c(KUNCI_UTAMA, "PEMETAAN_Q_ADIL"), function(k) {
+  mk <- metrik_per_kelas(y_ref, oof[[k]]$kelas)
+  rbind(cbind(Model = k, mk),
+        data.frame(Model = k, Kelas = "Rata-rata makro", Presisi = mean(mk$Presisi, na.rm = TRUE),
+                   Recall = mean(mk$Recall), Specificity = mean(mk$Specificity), F1 = mean(mk$F1)))
+}))
+tab_rq3d_a$Akurasi <- ifelse(tab_rq3d_a$Kelas == "Rata-rata makro",
+  sapply(tab_rq3d_a$Model, function(k) mean(oof[[k]]$kelas == y_ref)), NA)
+tab_rq3d_a[, 3:7] <- round(tab_rq3d_a[, 3:7], 3)
+print(tab_rq3d_a, row.names = FALSE)
+
+# ROC satu-lawan-lainnya. Skor pemetaan langsung = jumlah kode dari pengecoh yang dipilih
+# (makin banyak -> Tinggi; makin sedikit -> Rendah). Untuk Sedang tidak ada skor monoton.
+n_manif_oof <- rowSums((as.matrix(opt_B[id_oof, ]) %*% M_opsi_B) > 0)
+roc_rq3d <- list(
+  ANN_Rendah = pROC::roc(as.integer(y_ref == "Rendah"), oof[[KUNCI_UTAMA]]$prob[, "Rendah"], quiet = TRUE),
+  ANN_Tinggi = pROC::roc(as.integer(y_ref == "Tinggi"), oof[[KUNCI_UTAMA]]$prob[, "Tinggi"], quiet = TRUE),
+  PQ_Rendah  = pROC::roc(as.integer(y_ref == "Rendah"), -n_manif_oof, quiet = TRUE),
+  PQ_Tinggi  = pROC::roc(as.integer(y_ref == "Tinggi"),  n_manif_oof, quiet = TRUE))
+auc_rq3d <- sapply(roc_rq3d, function(r) as.numeric(pROC::auc(r)))
+cat("\nAUC (satu kelas lawan lainnya):\n"); print(round(auc_rq3d, 3))
+for (kl in c("Rendah", "Tinggi")) {
+  t <- pROC::roc.test(roc_rq3d[[paste0("ANN_", kl)]], roc_rq3d[[paste0("PQ_", kl)]], method = "delong")
+  cat(sprintf("  Uji DeLong AUC ANN vs pemetaan langsung (%s): p = %s\n", kl, format.pval(t$p.value, digits = 3)))
+}
+png(sprintf("RQ3d_ROC_%s.png", KODE_RUN), width = 1600, height = 800, res = 150)
+par(mfrow = c(1, 2))
+for (kl in c("Rendah", "Tinggi")) {
+  plot(roc_rq3d[[paste0("ANN_", kl)]], col = "#1F3864", lwd = 2, legacy.axes = TRUE,
+       main = paste0("ROC ", kl, " vs lainnya"))
+  plot(roc_rq3d[[paste0("PQ_", kl)]], col = "#E8703A", lwd = 2, lty = 2, add = TRUE)
+  legend("bottomright", bty = "n", lwd = 2, lty = c(1, 2), col = c("#1F3864", "#E8703A"),
+         legend = c(sprintf("CDNN (AUC %.3f)", auc_rq3d[paste0("ANN_", kl)]),
+                    sprintf("Pemetaan langsung (AUC %.3f)", auc_rq3d[paste0("PQ_", kl)])))
+}
+dev.off()
+cat(sprintf("✓ Gambar ROC tersimpan: RQ3d_ROC_%s.png\n", KODE_RUN))
+s_a <- boot_selisih(y_ref, oof[[KUNCI_UTAMA]]$kelas, oof$PEMETAAN_Q_ADIL$kelas)
+cat(sprintf("Selisih QWK CDNN - pemetaan langsung: %.3f [%.3f, %.3f]\n\n", s_a[1], s_a[2], s_a[3]))
+
+cat("=== RQ3d(b) Terhadap konsensus dosen (rujukan independen), ", length(id_rq3), " pola ===\n", sep = "")
+m_P <- metrik_kode(P, D)
+tab_rq3d_b <- data.frame(Pendekatan = c("CDNN (kode komponen CDM)", "Pemetaan langsung Q-matrix"),
+                         rbind(round(m_C, 3), round(m_P, 3)), check.names = FALSE)
+print(tab_rq3d_b, row.names = FALSE)
+cat("Selisih CDNN - pemetaan langsung (bootstrap berpasangan, per mahasiswa):\n")
+for (nm in c("Kappa", "Presisi", "Recall", "F1")) {
+  s <- boot_kode(C, P, D, nm)
+  cat(sprintf("  %-8s %.3f [%.3f, %.3f]\n", nm, s[1], s[2], s[3]))
+}
+kat_pq <- oof$PEMETAAN_Q_ADIL$kelas[id_rq3]
+s_kat <- boot_selisih(kat_dosen, kat_cdnn, kat_pq)
+cat(sprintf("Tingkat kategori: QWK dosen vs CDNN %.3f | dosen vs pemetaan langsung %.3f | selisih %.3f [%.3f, %.3f]\n",
+            qwk(kat_dosen, kat_cdnn), qwk(kat_dosen, kat_pq), s_kat[1], s_kat[2], s_kat[3]))
+
+# ── Simpan ──────────────────────────────────────────────────
+saveRDS(list(id_rq3 = id_rq3, konsensus_dosen = D, rater = R, kode_cdm = C, kode_pemetaan = P,
+             fleiss = fleiss, rq3c_kode = m_C, rq3c_kode_ci = ci_C, rq3c_per_kode = per_kode,
+             kat_dosen = kat_dosen, kat_cdnn = kat_cdnn, rq3d_a = tab_rq3d_a, auc_rq3d = auc_rq3d,
+             roc_rq3d = roc_rq3d, rq3d_b = tab_rq3d_b),
+        sprintf("RQ3CD_%s.rds", KODE_RUN))
+cat(sprintf("\n✓ Hasil RQ3c dan RQ3d tersimpan: RQ3CD_%s.rds\n", KODE_RUN))
+```
+# SECTION I. KUALITAS LABEL PENGUASAAN ATRIBUT (y1) DARI CDM STAGE 1
+```{r}
+# ============================================================
+# SECTION I. KUALITAS LABEL PENGUASAAN ATRIBUT (y1) DARI CDM STAGE 1
+# ============================================================
+library(GDINA); library(ggplot2)
+cat(strrep("=", 60), "\nSECTION I. KUALITAS PENGUASAAN ATRIBUT (y1)\n", strrep("=", 60), "\n\n", sep = "")
+
+# ── I.1 Stage 1 dengan spesifikasi yang sama dengan R1 ──────
+X1_B <- as.matrix(resp_B[, item_cols]); storage.mode(X1_B) <- "integer"
+Q_y1 <- Q_item_aktif[item_cols, konsep_cols]
+set.seed(spek_cdm$seed)
+fit_y1 <- GDINA(dat = X1_B, Q = Q_y1, model = spek_cdm$model_s1, verbose = 0)
+map_y1 <- GDINA::personparm(fit_y1, what = "MAP")[, seq_along(konsep_cols)]
+mp_y1  <- GDINA::personparm(fit_y1, what = "mp")[, seq_along(konsep_cols)]
+dimnames(map_y1) <- dimnames(mp_y1) <- list(rownames(resp_B), konsep_cols)
+
+# Cek: harus identik dengan label y1 yang dipakai ANN (dari R1)
+sepakat_y1 <- colMeans(map_y1 == as.matrix(cdm_B$mastery_prob[rownames(resp_B), konsep_cols]))
+cat("Kesesuaian MAP Section I dengan label y1 cdm_B per atribut:\n"); print(round(sepakat_y1, 3))
+if (any(sepakat_y1 < 0.99)) warning("Stage 1 Section I berbeda dari label cdm_B. Periksa Q atau spek_cdm.")
+
+# ── I.2 Classification Accuracy Index (Wang dkk., 2015) ─────
+CA_hasil <- GDINA::CA(fit_y1)
+cat(sprintf("\nTingkat pola: akurasi (tau) = %.3f | konsistensi (gamma) = %.3f\n",
+            CA_hasil$tau, CA_hasil$gamma))
+tabel_CA_atribut <- data.frame(
+  Atribut     = konsep_cols,
+  Prevalensi  = round(colMeans(map_y1), 3),
+  Akurasi     = round(as.numeric(CA_hasil$tau_k), 3),
+  Konsistensi = round(as.numeric(CA_hasil$gamma_k), 3))
+print(tabel_CA_atribut, row.names = FALSE)
+
+# ── I.3 Verifikasi arah theta ───────────────────────────────
+if (!exists("theta_B")) theta_B <- as.numeric(irt_B$theta)
+if (is.null(names(theta_B))) names(theta_B) <- rownames(resp_B)
+theta_y1 <- theta_B[rownames(resp_B)]
+skor_total_B <- rowSums(X1_B)
+cor_verifikasi <- cor(skor_total_B, theta_y1, method = "spearman")
+cat(sprintf("\nVerifikasi urutan theta vs skor total (harus > 0,90): %.3f\n", cor_verifikasi))
+stopifnot(cor_verifikasi > 0.90)
+
+# ── I.4 Bukti konvergen dan diskriminan ─────────────────────
+# Baris = P(mastery) atribut, kolom = proporsi benar pada butir tiap atribut.
+# Diagonal = konvergen, di luar diagonal = diskriminan.
+sub_skor <- sapply(konsep_cols, function(a) {
+  item_a <- item_cols[Q_y1[, a] == 1]
+  rowMeans(X1_B[, item_a, drop = FALSE]) })
+mtx_kd <- round(cor(mp_y1, sub_skor, method = "spearman"), 3)
+dimnames(mtx_kd) <- list(paste0("P_", konsep_cols), paste0("Skor_", konsep_cols))
+cat("\nKorelasi Spearman P(mastery) vs skor butir per atribut:\n"); print(mtx_kd)
+konvergen   <- diag(mtx_kd)
+diskriminan <- sapply(seq_along(konsep_cols), function(i) max(mtx_kd[i, -i]))
+cat(sprintf("Diagonal tertinggi di barisnya pada %d dari %d atribut\n",
+            sum(konvergen > diskriminan), length(konsep_cols)))
+
+# ── I.5 Korelasi dengan theta IRT ───────────────────────────
+mastery_total   <- rowSums(mp_y1)
+cor_theta_total <- cor(theta_y1, mastery_total, method = "spearman")
+cor_theta_a     <- sapply(konsep_cols, function(a) cor(theta_y1, mp_y1[, a], method = "spearman"))
+cat(sprintf("\nSpearman theta vs jumlah P(mastery): %.3f\n", cor_theta_total))
+
+# ── I.6 Kriteria di luar model: kategori penguasaan dosen ───
+LVL_KUASA <- c("Rendah", "Sedang", "Tinggi")
+id_rat  <- intersect(names(kat_rating), rownames(resp_B))
+kat_num <- match(as.character(kat_rating[id_rat]), LVL_KUASA)
+stopifnot("Label kat_rating tidak dikenal" = !anyNA(kat_num))
+set.seed(SEED_UTAMA + 4000)
+ci_spearman <- function(x, y, B = 2000) {
+  v <- replicate(B, { i <- sample.int(length(x), replace = TRUE)
+                      suppressWarnings(cor(x[i], y[i], method = "spearman")) })
+  c(rho = cor(x, y, method = "spearman"), quantile(v, c(.025, .975), na.rm = TRUE))
+}
+ext_y1 <- rbind(
+  Jumlah_P_mastery = ci_spearman(mastery_total[id_rat], kat_num),
+  Skor_total       = ci_spearman(skor_total_B[id_rat], kat_num))
+ext_atribut <- sapply(konsep_cols, function(a) cor(mp_y1[id_rat, a], kat_num, method = "spearman"))
+cat(sprintf("\nSpearman dengan kategori penguasaan dosen (n = %d):\n", length(id_rat)))
+print(round(ext_y1, 3))
+
+# ── I.7 Tabel ringkasan ─────────────────────────────────────
+tabel_ringkasan_y1 <- data.frame(
+  Atribut             = konsep_cols,
+  CA_Akurasi          = tabel_CA_atribut$Akurasi,
+  CA_Konsistensi      = tabel_CA_atribut$Konsistensi,
+  Konvergen_Skor      = as.numeric(konvergen),
+  Diskriminan_Maks    = round(diskriminan, 3),
+  Korelasi_Theta      = round(as.numeric(cor_theta_a), 3),
+  Korelasi_Dosen      = round(as.numeric(ext_atribut), 3))
+cat("\n=== Ringkasan kualitas y1 ===\n"); print(tabel_ringkasan_y1, row.names = FALSE)
+write.csv(tabel_ringkasan_y1, "RQ3a_kinerja_y1_ringkasan.csv", row.names = FALSE)
+
+# ── I.8 Visualisasi theta vs P(mastery) ─────────────────────
+df_scatter <- data.frame(theta = rep(theta_y1, times = length(konsep_cols)),
+                         mastery_prob = as.vector(mp_y1),
+                         Atribut = rep(konsep_cols, each = nrow(mp_y1)))
+p_scatter_y1 <- ggplot(df_scatter, aes(theta, mastery_prob)) +
+  geom_point(alpha = 0.3, size = 1, color = "#1F3864") +
+  geom_smooth(method = "loess", se = TRUE, color = "#E8703A", linewidth = 0.8) +
+  facet_wrap(~ Atribut, ncol = 3) +
+  labs(title = "Hubungan Theta IRT dengan Probabilitas Penguasaan Atribut",
+       x = expression(theta ~ "(IRT)"), y = "P(mastery)") +
+  theme_minimal(base_size = 11) +
+  theme(strip.background = element_rect(fill = "#1F3864"),
+        strip.text = element_text(color = "white", face = "bold"))
+print(p_scatter_y1)
+ggsave("RQ3a_scatter_theta_vs_mastery.png", p_scatter_y1, width = 10, height = 7, dpi = 150)
+
+saveRDS(list(CA = CA_hasil[c("tau", "gamma", "tau_k", "gamma_k")], tabel_CA = tabel_CA_atribut,
+             konvergen_diskriminan = mtx_kd, cor_theta_total = cor_theta_total,
+             eksternal = ext_y1, eksternal_atribut = ext_atribut, ringkasan = tabel_ringkasan_y1,
+             sepakat_label = sepakat_y1),
+        sprintf("Y1_%s.rds", KODE_RUN))
+
+
+# ── I.9 Sensitivitas: tanpa butir lemah K10 ─────────────────
+buang  <- intersect(paste0("Q", ITEM_BUANG_K10), item_cols)
+it25   <- setdiff(item_cols, buang); X25 <- X1_B[, it25]; Q25 <- Q_y1[it25, ]
+set.seed(spek_cdm$seed)
+fit25  <- GDINA(dat = X25, Q = Q25, model = spek_cdm$model_s1, verbose = 0)
+mp25   <- GDINA::personparm(fit25, what = "mp")[, seq_along(konsep_cols)]
+map25  <- GDINA::personparm(fit25, what = "MAP")[, seq_along(konsep_cols)]
+colnames(mp25) <- colnames(map25) <- konsep_cols
+sub25  <- sapply(konsep_cols, function(a) rowMeans(X25[, Q25[, a] == 1, drop = FALSE]))
+m25    <- cor(mp25, sub25, method = "spearman")
+sens_y1 <- data.frame(Atribut = konsep_cols,
+  Konv_30 = round(diag(mtx_kd), 3), Disk_30 = round(diskriminan, 3),
+  Konv_25 = round(diag(m25), 3),
+  Disk_25 = round(sapply(seq_along(konsep_cols), function(i) max(m25[i, -i])), 3),
+  Sepakat_MAP = round(colMeans(map25 == map_y1), 3))
+cat(sprintf("\n=== Sensitivitas y1 tanpa butir %s ===\n", paste(buang, collapse = ", ")))
+print(sens_y1, row.names = FALSE)
+cat(sprintf("\n✓ Section I selesai | Y1_kualitas_label.csv, Scatter_theta_vs_mastery.png,sensitivitas_25 = sens_y1, Y1_%s.rds\n", KODE_RUN))
+```
+
+# TAHAP 7: LAPORAN RQ3a -- KINERJA CDNN MENGKLASIFIKASIKAN KATEGORI MISKONSEPSI (y2)
+```{r}
+# ============================================================
+# TAHAP 7: LAPORAN RQ3a -- KINERJA CDNN MENGKLASIFIKASIKAN KATEGORI MISKONSEPSI (y2)
+# ============================================================
+library(ggplot2); library(pROC)
+cat(strrep("=", 60), "\nTAHAP 7. LAPORAN RQ3a\n", strrep("=", 60), "\n\n", sep = "")
+
+ev7 <- readRDS(sprintf("EVAL6D_%s.rds", KODE_RUN))
+y_ref7  <- ev7$y_ref
+k_utama <- paste0("ANN_", ev7$SKEMA_UTAMA, "_B")
+k_A     <- sub("_B$", "_A", k_utama)
+model7  <- c(B = k_utama, A = k_A)
+dir_out <- "outputs_rq3a"; if (!dir.exists(dir_out)) dir.create(dir_out)
+N_BOOT7 <- 2000
+
+# ── 7.1 Fungsi bantu ────────────────────────────────────────
+kappa_cohen <- function(o, p) {
+  t <- table(factor(o, LVL_Y2), factor(p, LVL_Y2)); po <- sum(diag(t)) / sum(t)
+  pe <- sum(rowSums(t) * colSums(t)) / sum(t)^2; (po - pe) / (1 - pe)
+}
+ci_boot7 <- function(fungsi, o, p, seed) {
+  set.seed(seed); n <- length(o)
+  v <- replicate(N_BOOT7, { i <- sample.int(n, n, replace = TRUE); fungsi(o[i], p[i]) })
+  quantile(v, c(.025, .975), na.rm = TRUE)
+}
+fmt_ci <- function(x, ci) sprintf("%.3f [%.3f, %.3f]", x, ci[1], ci[2])
+per_kelas <- function(o, p) do.call(rbind, lapply(LVL_Y2, function(k) {
+  tp <- sum(o == k & p == k); fp <- sum(o != k & p == k)
+  fn <- sum(o == k & p != k); tn <- sum(o != k & p != k)
+  pr <- if (tp + fp > 0) tp / (tp + fp) else NA; rc <- tp / (tp + fn)
+  data.frame(Kelas = k, N_aktual = tp + fn, Presisi = pr, Recall = rc,
+             Specificity = tn / (tn + fp),
+             F1 = if (is.na(pr) || pr + rc == 0) 0 else 2 * pr * rc / (pr + rc))
+}))
+
+# ── 7.2 Kurva ROC per kelas (satu lawan sisanya) dengan CI DeLong ──
+roc7 <- lapply(model7, function(k) lapply(setNames(LVL_Y2, LVL_Y2), function(kl)
+  pROC::roc(as.integer(y_ref7 == kl), ev7$oof[[k]]$prob[, kl], quiet = TRUE, direction = "<")))
+auc7 <- lapply(roc7, function(r) t(sapply(r, function(x) {
+  ci <- as.numeric(pROC::ci.auc(x, method = "delong")); c(AUC = ci[2], Bawah = ci[1], Atas = ci[3]) })))
+
+# ── 7.3 Ringkasan metrik keseluruhan ────────────────────────
+ringkas7 <- do.call(cbind, lapply(names(model7), function(kd) {
+  k <- model7[[kd]]; p <- ev7$oof[[k]]$kelas
+  m <- c(ringkas_metrik(y_ref7, p, ev7$oof[[k]]$prob))
+  sd <- 1000 * which(names(model7) == kd)
+  v <- c(QWK = fmt_ci(qwk(y_ref7, p), ci_boot7(qwk, y_ref7, p, SEED_UTAMA + 7000 + sd)),
+         Kappa_Cohen = fmt_ci(kappa_cohen(y_ref7, p), ci_boot7(kappa_cohen, y_ref7, p, SEED_UTAMA + 7100 + sd)),
+         Akurasi = fmt_ci(mean(p == y_ref7), ci_boot7(function(o, q) mean(o == q), y_ref7, p, SEED_UTAMA + 7200 + sd)),
+         F1_makro = sprintf("%.3f", m["F1_makro"]),
+         Akurasi_berdekatan = sprintf("%.3f", mean(abs(as.integer(p) - as.integer(y_ref7)) <= 1)),
+         MAE = sprintf("%.3f", m["MAE"]), Brier = sprintf("%.3f", m["Brier"]),
+         setNames(sprintf("%.3f [%.3f, %.3f]", auc7[[kd]][, "AUC"], auc7[[kd]][, "Bawah"], auc7[[kd]][, "Atas"]),
+                  paste0("AUC_", LVL_Y2)))
+  setNames(data.frame(v), paste0("Kondisi_", kd))
+}))
+ringkas7 <- data.frame(Metrik = rownames(ringkas7), ringkas7, row.names = NULL)
+cat(sprintf("=== 7.3 Kinerja keseluruhan, %d mahasiswa Kondisi B, out-of-fold ===\n", length(y_ref7)))
+cat(sprintf("Model utama: %s | pembanding: %s | CI 95%% bootstrap (AUC: DeLong)\n", k_utama, k_A))
+print(ringkas7, row.names = FALSE)
+
+# ── 7.4 Metrik per kelas ────────────────────────────────────
+kelas7 <- do.call(rbind, lapply(names(model7), function(kd) {
+  pk <- per_kelas(y_ref7, ev7$oof[[model7[[kd]]]]$kelas)
+  mk <- data.frame(Kelas = "Rata-rata makro", N_aktual = sum(pk$N_aktual),
+                   Presisi = mean(pk$Presisi, na.rm = TRUE), Recall = mean(pk$Recall),
+                   Specificity = mean(pk$Specificity), F1 = mean(pk$F1))
+  cbind(Kondisi = kd, rbind(pk, mk))
+}))
+kelas7[, 4:7] <- round(kelas7[, 4:7], 3)
+cat("\n=== 7.4 Metrik per kelas (Kelas = kategori miskonsepsi menurut label rujukan) ===\n")
+print(kelas7, row.names = FALSE)
+
+# ── 7.5 Confusion matrix ────────────────────────────────────
+cm7 <- lapply(model7, function(k) table(Rujukan = y_ref7, Prediksi = ev7$oof[[k]]$kelas))
+cat("\n=== 7.5 Confusion matrix (baris = label rujukan, kolom = prediksi) ===\n")
+for (kd in names(cm7)) { cat("Kondisi", kd, "\n"); print(cm7[[kd]]) }
+cat("Salah klasifikasi dua tingkat (Rendah <-> Tinggi), Kondisi B:",
+    cm7$B["Rendah", "Tinggi"] + cm7$B["Tinggi", "Rendah"], "mahasiswa\n")
+
+plot_cm <- function(tb, judul) {
+  d <- as.data.frame(tb); names(d) <- c("Rujukan", "Prediksi", "N")
+  d$Persen <- 100 * d$N / ave(d$N, d$Rujukan, FUN = sum)
+  d$Warna  <- ifelse(d$Persen > 50, "white", "#1F3864")
+  ggplot(d, aes(Prediksi, Rujukan, fill = Persen)) +
+    geom_tile(color = "white", linewidth = 1) +
+    geom_text(aes(label = sprintf("%d\n(%.1f%%)", N, Persen), color = Warna),
+              size = 4.2, fontface = "bold") +
+    scale_color_identity() +
+    scale_fill_gradient(low = "#EAF1FB", high = "#1F3864", limits = c(0, 100)) +
+        scale_y_discrete(limits = LVL_Y2) +
+    labs(title = judul, subtitle = "Persentase per baris label rujukan",
+         x = "Prediksi CDNN", y = "Label rujukan CDM", fill = "%") +
+    theme_minimal(base_size = 11) + theme(panel.grid = element_blank())
+}
+p_cm7 <- lapply(names(cm7), function(kd) plot_cm(cm7[[kd]], sprintf("Confusion matrix, Kondisi %s (out-of-fold)", kd)))
+names(p_cm7) <- names(cm7)
+
+# ── 7.6 Kurva ROC ───────────────────────────────────────────
+warna7 <- c(Rendah = "#1565C0", Sedang = "#2E7D32", Tinggi = "#C62828")
+plot_roc <- function(kd) {
+  d <- do.call(rbind, lapply(LVL_Y2, function(kl) {
+    r <- roc7[[kd]][[kl]]
+    data.frame(FPR = 1 - r$specificities, TPR = r$sensitivities,
+               Kelas = sprintf("%s (AUC %.3f)", kl, auc7[[kd]][kl, "AUC"]))
+  }))
+  d <- d[order(d$Kelas, d$FPR, d$TPR), ]
+  ggplot(d, aes(FPR, TPR, color = Kelas)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray60") +
+    geom_path(linewidth = 1) +
+    scale_color_manual(values = setNames(warna7, sort(unique(d$Kelas)))) +
+    coord_equal() +
+    labs(title = sprintf("Kurva ROC per kategori, Kondisi %s (out-of-fold)", kd),
+         x = "1 - Specificity", y = "Sensitivity (recall)", color = NULL) +
+    theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+}
+p_roc7 <- lapply(setNames(names(model7), names(model7)), plot_roc)
+
+# ── 7.7 Kestabilan antarlipatan ─────────────────────────────
+lip7 <- do.call(rbind, lapply(sort(unique(ev7$fold_oof)), function(f) {
+  i <- ev7$fold_oof == f
+  data.frame(Lipatan = f, N_uji = sum(i),
+             QWK_B = qwk(y_ref7[i], ev7$oof[[k_utama]]$kelas[i]),
+             Akurasi_B = mean(ev7$oof[[k_utama]]$kelas[i] == y_ref7[i]),
+             QWK_A = qwk(y_ref7[i], ev7$oof[[k_A]]$kelas[i]),
+             Akurasi_A = mean(ev7$oof[[k_A]]$kelas[i] == y_ref7[i]))
+}))
+lip7 <- rbind(lip7, data.frame(Lipatan = "SD", N_uji = NA,
+  QWK_B = sd(lip7$QWK_B), Akurasi_B = sd(lip7$Akurasi_B),
+  QWK_A = sd(lip7$QWK_A), Akurasi_A = sd(lip7$Akurasi_A)))
+lip7[, 3:6] <- round(lip7[, 3:6], 3)
+cat("\n=== 7.7 Kinerja per lipatan luar ===\n"); print(lip7, row.names = FALSE)
+
+# ── 7.8 Tampilkan dan simpan ────────────────────────────────
+for (kd in names(model7)) { print(p_cm7[[kd]]); print(p_roc7[[kd]]) }
+for (kd in names(model7)) {
+  ggsave(file.path(dir_out, sprintf("RQ3a_CM_%s.png", kd)),  p_cm7[[kd]],  width = 6, height = 5, dpi = 300, bg = "white")
+  ggsave(file.path(dir_out, sprintf("RQ3a_ROC_%s.png", kd)), p_roc7[[kd]], width = 6, height = 6, dpi = 300, bg = "white")
+}
+write.csv(ringkas7, file.path(dir_out, "RQ3a_ringkasan.csv"), row.names = FALSE)
+write.csv(kelas7,   file.path(dir_out, "RQ3a_per_kelas.csv"), row.names = FALSE)
+write.csv(lip7,     file.path(dir_out, "RQ3a_per_lipatan.csv"), row.names = FALSE)
+saveRDS(list(model = model7, ringkasan = ringkas7, per_kelas = kelas7, cm = cm7,
+             auc = auc7, per_lipatan = lip7, sumber = "out-of-fold nested CV, label rujukan Kondisi B"),
+        sprintf("T7_RQ3A_%s.rds", KODE_RUN))
+cat(sprintf("\n✓ Tahap 7 selesai | folder %s/ dan T7_RQ3A_%s.rds\n", dir_out, KODE_RUN))
+```
+# TAHAP 8: MODEL FINAL CDNN UNTUK CDNN-Dx 
+```{r}
+# ============================================================
+# TAHAP 8: MODEL FINAL CDNN UNTUK CDNN-Dx
+# ============================================================
+cat(strrep("=", 60), "\nTAHAP 8. MODEL FINAL CDNN\n", strrep("=", 60), "\n\n", sep = "")
+RT_MIN_FINAL <- if (exists("RT_MIN_DETIK")) RT_MIN_DETIK else 450     # kriteria Kondisi B
+F_INNER_FINAL <- sprintf("FINAL_INNER_%s.rds", KODE_RUN)
+
+# ── 8.1 Label final dari seluruh Kondisi B ──────────────────
+id_fin <- rownames(resp_B)
+m_cdm  <- kalibrasi_cdm(resp_B, opt_B, spek_cdm, konsep_cols, misc_cols, item_cols,
+                        "B-final", verbose = FALSE)
+s_fin  <- skor_cdm(m_cdm, resp_B, opt_B)
+sm_fin <- setNames(as.numeric(s_fin$skor_misc), id_fin)
+rat_fin <- intersect(id_fin, names(kat_rating))
+cut_fin <- suppressWarnings(kalibrasi_cutoff(sm_fin[rat_fin], kat_rating[rat_fin]))
+metode_cut <- "polr"
+if (!isTRUE(cut_fin$ok)) {
+  stopifnot("kalibrasi_cutoff_empiris belum didefinisikan (jalankan 6D-tambahan)" =
+              exists("kalibrasi_cutoff_empiris"))
+  cut_fin <- kalibrasi_cutoff_empiris(sm_fin[rat_fin], kat_rating[rat_fin]); metode_cut <- "empiris"
+}
+y2_fin <- factor(as.character(terapkan_cutoff(cut_fin, sm_fin)), levels = LVL_Y2)
+names(y2_fin) <- id_fin
+cat(sprintf("8.1 Cut-score final (%s, %d pola rating): Rendah 0-%d | Sedang %d-%d | Tinggi >= %d kode\n",
+            metode_cut, length(rat_fin), cut_fin$maks_rendah, cut_fin$maks_rendah + 1,
+            cut_fin$maks_sedang, cut_fin$maks_sedang + 1))
+print(table(y2_final = y2_fin))
+cat(sprintf("Kesesuaian dengan label 4F/4G (cdm_B$y2): %.1f%%\n",
+            100 * mean(as.character(y2_fin) == as.character(cdm_B$y2[id_fin]))))
+if (!is.null(cdm_B$cutoff))
+  cat(sprintf("Cut-score 4F: Rendah 0-%d | Sedang %d-%d\n", cdm_B$cutoff$maks_rendah,
+              cdm_B$cutoff$maks_rendah + 1, cdm_B$cutoff$maks_sedang))
+
+# ── 8.2 Pemilihan hyperparameter: inner CV GRID pada seluruh data ──
+X_fin <- as.matrix(fitur_B$feat_j1[id_fin, ])
+if (file.exists(F_INNER_FINAL)) {
+  pil_fin <- readRDS(F_INNER_FINAL); cat("\n✓ Inner CV final dimuat dari", F_INNER_FINAL, "\n")
+} else {
+  cat(sprintf("\n8.2 Inner CV GRID (%d konfigurasi x %d lipatan) pada %d mahasiswa ...\n",
+              length(GRID_SIZE) * length(GRID_DECAY), K_INNER, length(id_fin)))
+  t0 <- Sys.time()
+  set.seed(SEED_UTAMA + 800); lip_fin <- lipat_dalam(y2_fin, K_INNER)
+  pil_fin <- pilih_cfg("GRID", X_fin, y2_fin, FALSE, lip_fin, seed = SEED_UTAMA + 800)
+  pil_fin$durasi_menit <- round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1)
+  saveRDS(pil_fin, F_INNER_FINAL)
+  cat(sprintf("✓ selesai (%.1f menit), tersimpan %s\n", pil_fin$durasi_menit, F_INNER_FINAL))
+}
+cat(sprintf("Konfigurasi terpilih: size = %d, decay = %g (QWK dalam = %.3f)\n",
+            pil_fin$cfg$size, pil_fin$cfg$decay, pil_fin$skor_dalam))
+cat("Lima konfigurasi teratas:\n"); print(head(pil_fin$riwayat, 5), row.names = FALSE)
+if (exists("hasil_cv"))
+  cat("Pilihan GRID di lipatan luar (size/decay):",
+      paste(sapply(hasil_cv, function(h) sprintf("%d/%g", h$cfg$ANN_GRID_B$size, h$cfg$ANN_GRID_B$decay)),
+            collapse = "; "), "\n")
+
+# ── 8.3 ANN final ───────────────────────────────────────────
+ann_fin <- latih_ann(X_fin, y2_fin, pil_fin$cfg, bobot = FALSE)
+p_fin   <- prediksi_ann(ann_fin, X_fin)
+m_latih <- ringkas_metrik(y2_fin, p_fin$kelas, p_fin$prob)
+cat(sprintf("\n8.3 ANN final dilatih | kinerja pada data latihnya sendiri: QWK %.3f, akurasi %.3f\n",
+            m_latih["QWK"], m_latih["Akurasi"]))
+cat("    (bukan estimasi kinerja; estimasi yang sah = nested CV di Tahap 7)\n")
+
+# ── 8.4 Paket model ─────────────────────────────────────────
+m_cdm_app <- m_cdm; m_cdm_app$fit1 <- NULL            # cukup parameter, tanpa objek GDINA
+t7 <- if (file.exists(sprintf("T7_RQ3A_%s.rds", KODE_RUN))) readRDS(sprintf("T7_RQ3A_%s.rds", KODE_RUN)) else NULL
+bundle <- list(
+  versi        = "CDNN-Dx 2.0 (nested CV)",
+  dibuat       = format(Sys.time(), "%Y-%m-%d %H:%M"),
+  kode_run     = KODE_RUN,
+  item_cols    = item_cols, konsep_cols = konsep_cols, misc_cols = misc_cols,
+  lvl_y2       = LVL_Y2,
+  kunci        = setNames(as.character(kunci_vec[item_cols]), item_cols),
+  Q_prop       = Q_item_aktif[item_cols, konsep_cols],
+  fitur_kolom  = colnames(X_fin),
+  fitur_opsi   = FITUR_OPSI,
+  model_cdm    = m_cdm_app,
+  cutoff       = list(maks_rendah = cut_fin$maks_rendah, maks_sedang = cut_fin$maks_sedang,
+                      metode = metode_cut, n_rating = length(rat_fin)),
+  ann          = ann_fin,
+  cfg          = pil_fin$cfg,
+  inner_cv     = pil_fin$riwayat,
+  rt_min_detik = RT_MIN_FINAL,
+  n_latih      = length(id_fin),
+  sebaran_y2   = table(y2_fin),
+  kinerja      = if (!is.null(t7)) list(sumber = "nested CV out-of-fold, Tahap 7",
+                                        ringkasan = t7$ringkasan, per_kelas = t7$per_kelas) else NULL,
+  catatan      = c(
+    "Kategori (ANN) adalah keluaran utama. Kategori_CDM = kategori dari jumlah kode CDM, sebagai pembanding.",
+    "Kode miskonsepsi individual bersifat indikatif dan perlu dikonfirmasi pengajar (kesepakatan tingkat kode dengan dosen rendah).",
+    "Profil A3 dan A1 banyak dipengaruhi kemampuan umum, tafsirkan perbedaan antaratribut dengan hati-hati.",
+    sprintf("Model dilatih pada mahasiswa dengan waktu pengerjaan >= %d detik.", RT_MIN_FINAL)),
+  sesi         = list(R = R.version.string,
+                      paket = sapply(c("GDINA", "nnet"), function(p) as.character(packageVersion(p)))))
+saveRDS(bundle, "model_cdnn_final.rds")
+cat(sprintf("\n8.4 ✓ model_cdnn_final.rds tersimpan (%.1f MB)\n", file.size("model_cdnn_final.rds") / 2^20))
+
+# ── 8.5 Verifikasi file aplikasi ────────────────────────────
+cat("\n8.5 Verifikasi aplikasi (lingkungan bersih, hanya model_cdnn_final.rds + 2 file aplikasi)\n")
+env_app <- new.env(parent = as.environment("package:stats"))   # tanpa objek sesi penelitian
+sys.source("skor_cdm_app.R", envir = env_app)
+sys.source("prediksi_cdnn.R", envir = env_app)
+bdl <- readRDS("model_cdnn_final.rds")
+df_uji <- data.frame(ID = id_fin, resp_raw_B[id_fin, item_cols], check.names = FALSE,
+                     stringsAsFactors = FALSE)
+dg  <- env_app$diagnosis_cdnn(df_uji, bdl)
+ok  <- dg$id_valid
+cat(sprintf("  Baris valid: %d dari %d\n", length(ok), length(id_fin)))
+P_sesi <- predict(ann_fin, X_fin[ok, , drop = FALSE], type = "raw")
+cek <- c(
+  Fitur_maks_selisih     = max(abs(dg$fitur - X_fin[ok, colnames(dg$fitur)])),
+  Prob_ANN_maks_selisih  = max(abs(dg$prob_ann - P_sesi)),
+  Kategori_ANN_sama      = mean(dg$kategori$Kategori[match(ok, id_fin)] == as.character(p_fin$kelas[match(ok, id_fin)])),
+  Penguasaan_A1A6_sama   = mean(as.matrix(dg$penguasaan) == as.matrix(s_fin$mastery_map[ok, ])),
+  Kode_miskonsepsi_sama  = mean(as.matrix(dg$kode) == as.matrix(s_fin$misc_map[ok, ])),
+  Kategori_CDM_sama      = mean(dg$kategori$Kategori_CDM[match(ok, id_fin)] == as.character(y2_fin[ok])))
+print(round(cek, 6))
+if (cek["Fitur_maks_selisih"] < 1e-9 && cek["Prob_ANN_maks_selisih"] < 1e-9 && all(cek[3:6] == 1)) {
+  cat("  ✓ Aplikasi identik dengan pipeline penelitian\n")
+} else warning("Aplikasi BERBEDA dari pipeline penelitian. Periksa Q_prop, kunci, atau fitur.")
+cat("\nContoh keluaran aplikasi (5 baris pertama):\n"); print(head(dg$kategori, 5), row.names = FALSE)
+```
+
+
+# SECTION H. PEMETAAN PROFIL MISKONSEPSI BERDASARKAN DEMOGRAFI -- RQ2c
+```{r}
+# ============================================================
+# SECTION H. PEMETAAN PROFIL MISKONSEPSI BERDASARKAN DEMOGRAFI -- RQ2c
+# [UBAH] Diletakkan SETELAH Tahap 7 (butuh EVAL6D dan label final).
+# [UBAH] Kategori utama = prediksi CDNN out-of-fold (ANN_GRID_B), yaitu
+#        diagnosis CDNN untuk setiap mahasiswa saat ia TIDAK ikut melatih
+#        model. Label rujukan CDM dipakai sebagai pembanding.
+# [UBAH] Skor kontinu = jumlah kode miskonsepsi final (0-35), bukan skor_misc
+#        lama (rata-rata peluang).
+# [TAMBAH] Ukuran efek (Cramer's V, epsilon kuadrat), koreksi Holm untuk
+#        banyak uji, dan prevalensi kode per kelompok.
+# [HAPUS] Blok "UJI STATISTIK: KATEGORI MISKONSEPSI x GENDER" yang terpisah
+#        (sudah tercakup di sini). dplyr/tidyr tidak dipakai.
+# RQ2c bersifat deskriptif, sehingga tidak ada isu kebocoran data.
+# Butuh: demografi_raw, resp_B, cdm_B (4G), EVAL6D_<KODE_RUN>.rds, misc_cols, LVL_Y2.
+# ============================================================
+library(ggplot2)
+cat(strrep("=", 60), "\nSECTION H. PROFIL MISKONSEPSI MENURUT DEMOGRAFI (RQ2c)\n",
+    strrep("=", 60), "\n\n", sep = "")
+dir_h <- "outputs_rq2c"; if (!dir.exists(dir_h)) dir.create(dir_h)
+
+# ── H.0 Gabungkan data ──────────────────────────────────────
+ev_h  <- readRDS(sprintf("EVAL6D_%s.rds", KODE_RUN))
+k_h   <- paste0("ANN_", ev_h$SKEMA_UTAMA, "_B")
+ids_B <- rownames(resp_B)
+kode_final <- as.matrix(cdm_B$misc_prob[ids_B, misc_cols])           # kode final (MANIFES)
+
+dem <- demografi_raw[as.character(demografi_raw$ID) %in% ids_B, ]
+dem$ID <- as.character(dem$ID)
+stopifnot("ID ganda di demografi_raw" = !anyDuplicated(dem$ID))
+dem$CDNN   <- factor(as.character(ev_h$oof[[k_h]]$kelas[dem$ID]), levels = LVL_Y2)
+dem$CDM    <- factor(as.character(cdm_B$y2[dem$ID]), levels = LVL_Y2)
+dem$n_kode <- rowSums(kode_final[dem$ID, , drop = FALSE])
+dem$IAL_label  <- factor(dem$IAL, levels = 1:4,
+                         labels = c("Unggul", "Baik Sekali", "Baik", "Belum Terakreditasi"))
+dem$Ireg_label <- factor(dem$Ireg., levels = 1:3, labels = c("WIB", "WITA", "WIT"))
+dem$Gn_label   <- factor(dem$Gn, levels = 1:2, labels = c("Laki-laki", "Perempuan"))
+dem$Univ_label <- factor(dem$Univ.)
+
+cat(sprintf("N Kondisi B = %d | tergabung dengan demografi = %d\n", length(ids_B), nrow(dem)))
+cat(sprintf("Kesesuaian kategori CDNN (out-of-fold) dengan label CDM: %.1f%%\n",
+            100 * mean(dem$CDNN == dem$CDM)))
+
+VAR_H <- c(Gn_label = "Jenis kelamin", Ireg_label = "Wilayah",
+           IAL_label = "Akreditasi prodi", Univ_label = "Perguruan tinggi")
+
+# ── H.1 Fungsi analisis ─────────────────────────────────────
+cramer_v <- function(tab) {
+  x2 <- suppressWarnings(chisq.test(tab, correct = FALSE)$statistic)
+  as.numeric(sqrt(x2 / (sum(tab) * (min(dim(tab)) - 1))))
+}
+uji_kategori <- function(v, kat = "CDNN") {
+  d   <- dem[!is.na(dem[[v]]) & !is.na(dem[[kat]]), ]
+  tab <- table(droplevels(d[[v]]), d[[kat]])
+  ch  <- suppressWarnings(chisq.test(tab))
+  kecil <- any(ch$expected < 5)
+  p <- if (kecil) { set.seed(SEED_UTAMA + 5000)
+         fisher.test(tab, simulate.p.value = TRUE, B = 10000)$p.value } else ch$p.value
+  list(tabel = tab, persen = round(100 * prop.table(tab, 1), 1),
+       ringkas = data.frame(Variabel = VAR_H[[v]], Kategori = kat, N = sum(tab),
+                            Uji = if (kecil) "Fisher (simulasi)" else "Chi-square",
+                            Chi2 = round(unname(ch$statistic), 3), df = unname(ch$parameter),
+                            p = p, Cramer_V = round(cramer_v(tab), 3)))
+}
+uji_jumlah_kode <- function(v) {
+  d  <- dem[!is.na(dem[[v]]), ]; g <- droplevels(d[[v]])
+  kw <- kruskal.test(d$n_kode, g); n <- nrow(d)
+  desk <- do.call(rbind, lapply(split(d$n_kode, g), function(x)
+    data.frame(N = length(x), Rerata = round(mean(x), 2), SD = round(sd(x), 2),
+               Median = median(x), Q1 = quantile(x, .25, names = FALSE), Q3 = quantile(x, .75, names = FALSE))))
+  list(deskriptif = cbind(Kelompok = rownames(desk), desk, row.names = NULL),
+       ringkas = data.frame(Variabel = VAR_H[[v]], N = n, H = round(unname(kw$statistic), 3),
+                            df = unname(kw$parameter), p = kw$p.value,
+                            Epsilon2 = round(unname(kw$statistic) / (n - 1), 3)))
+}
+
+# ── H.2 Tabulasi silang kategori (CDNN utama, CDM pembanding) ──
+hasil_kat <- list()
+for (v in names(VAR_H)) for (kat in c("CDNN", "CDM")) {
+  r <- uji_kategori(v, kat); hasil_kat[[paste(v, kat)]] <- r
+  if (kat == "CDNN") {
+    cat(sprintf("\n=== %s x kategori miskonsepsi (CDNN) ===\n", VAR_H[[v]]))
+    print(r$tabel); cat("Persen per baris:\n"); print(r$persen)
+  }
+}
+ring_kat <- do.call(rbind, lapply(hasil_kat, `[[`, "ringkas"))
+ring_kat$p_Holm <- NA
+for (kat in c("CDNN", "CDM")) {                 # Holm per keluarga uji (4 variabel)
+  i <- ring_kat$Kategori == kat; ring_kat$p_Holm[i] <- p.adjust(ring_kat$p[i], "holm")
+}
+ring_kat$p <- signif(ring_kat$p, 3); ring_kat$p_Holm <- signif(ring_kat$p_Holm, 3)
+cat("\n=== Ringkasan uji asosiasi kategori (koreksi Holm untuk 4 variabel) ===\n")
+print(ring_kat, row.names = FALSE)
+
+# ── H.3 Jumlah kode miskonsepsi per kelompok ────────────────
+hasil_kode <- lapply(names(VAR_H), uji_jumlah_kode); names(hasil_kode) <- names(VAR_H)
+for (v in names(VAR_H)) {
+  cat(sprintf("\n=== Jumlah kode miskonsepsi menurut %s ===\n", VAR_H[[v]]))
+  print(hasil_kode[[v]]$deskriptif, row.names = FALSE)
+}
+ring_kode <- do.call(rbind, lapply(hasil_kode, `[[`, "ringkas"))
+ring_kode$p_Holm <- signif(p.adjust(ring_kode$p, "holm"), 3); ring_kode$p <- signif(ring_kode$p, 3)
+cat("\n=== Kruskal-Wallis jumlah kode (koreksi Holm) ===\n"); print(ring_kode, row.names = FALSE)
+cat("Panduan efek: Cramer's V sekitar 0,10 kecil, 0,30 sedang | epsilon kuadrat sekitar 0,01 kecil, 0,06 sedang, 0,14 besar\n")
+
+# ── H.4 Prevalensi kode per kelompok (10 kode tersering) ────
+top_kode <- names(sort(colMeans(kode_final[dem$ID, ]), decreasing = TRUE))[1:10]
+prev_kode <- lapply(c("Gn_label", "Ireg_label"), function(v) {
+  g <- droplevels(dem[[v]]); ok <- !is.na(g)
+  m <- sapply(split(as.data.frame(kode_final[dem$ID[ok], top_kode]), g[ok]), colMeans)
+  round(100 * m, 1)
+})
+names(prev_kode) <- c("Gn_label", "Ireg_label")
+cat("\n=== Persentase mahasiswa dengan kode tertentu (10 kode tersering) ===\n")
+for (v in names(prev_kode)) { cat(VAR_H[[v]], "\n"); print(prev_kode[[v]]) }
+
+# ── H.5 Visualisasi ─────────────────────────────────────────
+warna_kat <- c(Rendah = "#4CAF50", Sedang = "#E8A33D", Tinggi = "#C0392B")
+plot_demografi <- function(v) {
+  r <- hasil_kat[[paste(v, "CDNN")]]
+  d <- as.data.frame(r$tabel); names(d) <- c("Kelompok", "Kategori", "n")
+  d$Persen <- 100 * d$n / ave(d$n, d$Kelompok, FUN = sum)
+  nn <- tapply(d$n, d$Kelompok, sum)
+  d$Kelompok <- factor(d$Kelompok, levels = names(nn), labels = sprintf("%s\n(n = %d)", names(nn), nn))
+  ggplot(d, aes(Kelompok, Persen, fill = Kategori)) +
+    geom_col(width = 0.7) +
+    geom_text(aes(label = ifelse(Persen >= 5, sprintf("%.0f%%", Persen), "")),
+              position = position_stack(vjust = 0.5), size = 3.2, color = "white", fontface = "bold") +
+    scale_fill_manual(values = warna_kat) +
+    labs(title = sprintf("Kategori miskonsepsi (CDNN) menurut %s", tolower(VAR_H[[v]])),
+         x = NULL, y = "Persentase (%)", fill = "Kategori") +
+    theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+}
+p_h <- lapply(setdiff(names(VAR_H), "Univ_label"), plot_demografi)
+names(p_h) <- setdiff(names(VAR_H), "Univ_label")
+p_box_gn <- ggplot(dem[!is.na(dem$Gn_label), ], aes(Gn_label, n_kode, fill = Gn_label)) +
+  geom_boxplot(width = 0.5, alpha = 0.8, outlier.shape = NA) +
+  geom_jitter(width = 0.08, height = 0.15, alpha = 0.2, size = 1, color = "#1F3864") +
+  scale_fill_manual(values = c("Laki-laki" = "#1F3864", "Perempuan" = "#E8703A")) +
+  labs(title = "Jumlah kode miskonsepsi menurut jenis kelamin", x = NULL,
+       y = sprintf("Jumlah kode (0-%d)", length(misc_cols))) +
+  theme_minimal(base_size = 12) + theme(legend.position = "none")
+for (v in names(p_h)) { print(p_h[[v]])
+  ggsave(file.path(dir_h, sprintf("RQ2c_%s.png", sub("_label", "", v))), p_h[[v]],
+         width = 7, height = 5, dpi = 300, bg = "white") }
+print(p_box_gn)
+ggsave(file.path(dir_h, "RQ2c_boxplot_kode_gender.png"), p_box_gn, width = 7, height = 5, dpi = 300, bg = "white")
+
+# ── H.6 Simpan ──────────────────────────────────────────────
+write.csv(ring_kat,  file.path(dir_h, "RQ2c_uji_kategori.csv"), row.names = FALSE)
+write.csv(ring_kode, file.path(dir_h, "RQ2c_uji_jumlah_kode.csv"), row.names = FALSE)
+saveRDS(list(data = dem[, c("ID", names(VAR_H), "CDNN", "CDM", "n_kode")],
+             kategori = hasil_kat, ringkas_kategori = ring_kat,
+             jumlah_kode = hasil_kode, ringkas_jumlah_kode = ring_kode, prevalensi_kode = prev_kode),
+        sprintf("RQ2C_%s.rds", KODE_RUN))
+cat(sprintf("\n✓ Section H selesai | folder %s/ dan RQ2C_%s.rds\n", dir_h, KODE_RUN))
+```
+# SECTION H. PEMETAAN PROFIL MISKONSEPSI BERDASARKAN DEMOGRAFI -- RQ2c
+```{r}
+# ============================================================
+# SECTION H. PEMETAAN PROFIL MISKONSEPSI BERDASARKAN DEMOGRAFI -- RQ2c
+# [UBAH] Diletakkan SETELAH Tahap 7 (butuh EVAL6D dan label final).
+# [UBAH] Kategori utama = prediksi CDNN out-of-fold (ANN_GRID_B), yaitu
+#        diagnosis CDNN untuk setiap mahasiswa saat ia TIDAK ikut melatih
+#        model. Label rujukan CDM dipakai sebagai pembanding.
+# [UBAH] Skor kontinu = jumlah kode miskonsepsi final (0-35), bukan skor_misc
+#        lama (rata-rata peluang).
+# [TAMBAH] Ukuran efek (Cramer's V, epsilon kuadrat), koreksi Holm untuk
+#        banyak uji, dan prevalensi kode per kelompok.
+# [HAPUS] Blok "UJI STATISTIK: KATEGORI MISKONSEPSI x GENDER" yang terpisah
+#        (sudah tercakup di sini). dplyr/tidyr tidak dipakai.
+# RQ2c bersifat deskriptif, sehingga tidak ada isu kebocoran data.
+# Butuh: demografi_raw, resp_B, cdm_B (4G), EVAL6D_<KODE_RUN>.rds, misc_cols, LVL_Y2.
+# ============================================================
+library(ggplot2)
+cat(strrep("=", 60), "\nSECTION H. PROFIL MISKONSEPSI MENURUT DEMOGRAFI (RQ2c)\n",
+    strrep("=", 60), "\n\n", sep = "")
+dir_h <- "outputs_rq2c"; if (!dir.exists(dir_h)) dir.create(dir_h)
+
+# ── H.0 Gabungkan data ──────────────────────────────────────
+ev_h  <- readRDS(sprintf("EVAL6D_%s.rds", KODE_RUN))
+k_h   <- paste0("ANN_", ev_h$SKEMA_UTAMA, "_B")
+ids_B <- rownames(resp_B)
+kode_final <- as.matrix(cdm_B$misc_prob[ids_B, misc_cols])           # kode final (MANIFES)
+
+dem <- demografi_raw[as.character(demografi_raw$ID) %in% ids_B, ]
+dem$ID <- as.character(dem$ID)
+stopifnot("ID ganda di demografi_raw" = !anyDuplicated(dem$ID))
+dem$CDNN   <- factor(as.character(ev_h$oof[[k_h]]$kelas[dem$ID]), levels = LVL_Y2)
+dem$CDM    <- factor(as.character(cdm_B$y2[dem$ID]), levels = LVL_Y2)
+dem$n_kode <- rowSums(kode_final[dem$ID, , drop = FALSE])
+dem$IAL_label  <- factor(dem$IAL, levels = 1:4,
+                         labels = c("Unggul", "Baik Sekali", "Baik", "Belum Terakreditasi"))
+dem$Ireg_label <- factor(dem$Ireg., levels = 1:3, labels = c("WIB", "WITA", "WIT"))
+dem$Gn_label   <- factor(dem$Gn, levels = 1:2, labels = c("Laki-laki", "Perempuan"))
+dem$Univ_label <- factor(dem$Univ.)
+
+cat(sprintf("N Kondisi B = %d | tergabung dengan demografi = %d\n", length(ids_B), nrow(dem)))
+cat(sprintf("Kesesuaian kategori CDNN (out-of-fold) dengan label CDM: %.1f%%\n",
+            100 * mean(dem$CDNN == dem$CDM)))
+
+VAR_H <- c(Gn_label = "Jenis kelamin", Ireg_label = "Wilayah",
+           IAL_label = "Akreditasi prodi", Univ_label = "Perguruan tinggi")
+# Variabel yang memang DIBANDINGKAN secara inferensial. Variabel lain hanya
+# dipetakan secara deskriptif, setiap kelompok disajikan terpisah, karena
+# tujuan RQ2c bukan membandingkan wilayah, akreditasi, atau perguruan tinggi.
+VAR_UJI <- c("Gn_label")
+
+# ── H.1 Fungsi analisis ─────────────────────────────────────
+cramer_v <- function(tab) {
+  x2 <- suppressWarnings(chisq.test(tab, correct = FALSE)$statistic)
+  as.numeric(sqrt(x2 / (sum(tab) * (min(dim(tab)) - 1))))
+}
+uji_kategori <- function(v, kat = "CDNN") {
+  d   <- dem[!is.na(dem[[v]]) & !is.na(dem[[kat]]), ]
+  tab <- table(droplevels(d[[v]]), d[[kat]])
+  ch  <- suppressWarnings(chisq.test(tab))
+  kecil <- any(ch$expected < 5)
+  p <- if (kecil) { set.seed(SEED_UTAMA + 5000)
+         fisher.test(tab, simulate.p.value = TRUE, B = 10000)$p.value } else ch$p.value
+  list(tabel = tab, persen = round(100 * prop.table(tab, 1), 1),
+       ringkas = data.frame(Variabel = VAR_H[[v]], Kategori = kat, N = sum(tab),
+                            Uji = if (kecil) "Fisher (simulasi)" else "Chi-square",
+                            Chi2 = round(unname(ch$statistic), 3), df = unname(ch$parameter),
+                            p = p, Cramer_V = round(cramer_v(tab), 3)))
+}
+uji_jumlah_kode <- function(v) {
+  d  <- dem[!is.na(dem[[v]]), ]; g <- droplevels(d[[v]])
+  kw <- kruskal.test(d$n_kode, g); n <- nrow(d)
+  desk <- do.call(rbind, lapply(split(d$n_kode, g), function(x)
+    data.frame(N = length(x), Rerata = round(mean(x), 2), SD = round(sd(x), 2),
+               Median = median(x), Q1 = quantile(x, .25, names = FALSE), Q3 = quantile(x, .75, names = FALSE))))
+  list(deskriptif = cbind(Kelompok = rownames(desk), desk, row.names = NULL),
+       ringkas = data.frame(Variabel = VAR_H[[v]], N = n, H = round(unname(kw$statistic), 3),
+                            df = unname(kw$parameter), p = kw$p.value,
+                            Epsilon2 = round(unname(kw$statistic) / (n - 1), 3)))
+}
+
+# ── H.2 Tabulasi silang kategori (CDNN utama, CDM pembanding) ──
+hasil_kat <- list()
+for (v in names(VAR_H)) for (kat in c("CDNN", "CDM")) {
+  r <- uji_kategori(v, kat); hasil_kat[[paste(v, kat)]] <- r
+  if (kat == "CDNN") {
+    cat(sprintf("\n=== %s x kategori miskonsepsi (CDNN) ===\n", VAR_H[[v]]))
+    print(r$tabel); cat("Persen per baris:\n"); print(r$persen)
+  }
+}
+ring_kat <- do.call(rbind, lapply(hasil_kat[paste(rep(VAR_UJI, each = 2), c("CDNN", "CDM"))], `[[`, "ringkas"))
+ring_kat$p_Holm <- NA
+for (kat in c("CDNN", "CDM")) {                 # Holm per keluarga uji (variabel VAR_UJI)
+  i <- ring_kat$Kategori == kat; ring_kat$p_Holm[i] <- p.adjust(ring_kat$p[i], "holm")
+}
+ring_kat$p <- signif(ring_kat$p, 3); ring_kat$p_Holm <- signif(ring_kat$p_Holm, 3)
+cat("\n=== Uji asosiasi kategori, hanya variabel pembanding (VAR_UJI) ===\n")
+print(ring_kat, row.names = FALSE)
+
+# ── H.3 Jumlah kode miskonsepsi per kelompok ────────────────
+hasil_kode <- lapply(names(VAR_H), uji_jumlah_kode); names(hasil_kode) <- names(VAR_H)
+for (v in names(VAR_H)) {
+  cat(sprintf("\n=== Jumlah kode miskonsepsi menurut %s ===\n", VAR_H[[v]]))
+  print(hasil_kode[[v]]$deskriptif, row.names = FALSE)
+}
+ring_kode <- do.call(rbind, lapply(hasil_kode[VAR_UJI], `[[`, "ringkas"))
+ring_kode$p_Holm <- signif(p.adjust(ring_kode$p, "holm"), 3); ring_kode$p <- signif(ring_kode$p, 3)
+cat("\n=== Kruskal-Wallis jumlah kode, hanya variabel pembanding (VAR_UJI) ===\n"); print(ring_kode, row.names = FALSE)
+cat("Panduan efek: Cramer's V sekitar 0,10 kecil, 0,30 sedang | epsilon kuadrat sekitar 0,01 kecil, 0,06 sedang, 0,14 besar\n")
+
+# ── H.4 Prevalensi kode per kelompok (10 kode tersering) ────
+top_kode <- names(sort(colMeans(kode_final[dem$ID, ]), decreasing = TRUE))[1:10]
+prev_kode <- lapply(c("Gn_label", "Ireg_label"), function(v) {
+  g <- droplevels(dem[[v]]); ok <- !is.na(g)
+  m <- sapply(split(as.data.frame(kode_final[dem$ID[ok], top_kode]), g[ok]), colMeans)
+  round(100 * m, 1)
+})
+names(prev_kode) <- c("Gn_label", "Ireg_label")
+cat("\n=== Persentase mahasiswa dengan kode tertentu (10 kode tersering) ===\n")
+for (v in names(prev_kode)) { cat(VAR_H[[v]], "\n"); print(prev_kode[[v]]) }
+
+# ── H.5 Visualisasi ─────────────────────────────────────────
+warna_kat <- c(Rendah = "#4CAF50", Sedang = "#E8A33D", Tinggi = "#C0392B")
+plot_demografi <- function(v) {
+  r <- hasil_kat[[paste(v, "CDNN")]]
+  d <- as.data.frame(r$tabel); names(d) <- c("Kelompok", "Kategori", "n")
+  d$Persen <- 100 * d$n / ave(d$n, d$Kelompok, FUN = sum)
+  nn <- tapply(d$n, d$Kelompok, sum)
+  d$Kelompok <- factor(d$Kelompok, levels = names(nn), labels = sprintf("%s\n(n = %d)", names(nn), nn))
+  ggplot(d, aes(Kelompok, Persen, fill = Kategori)) +
+    geom_col(width = 0.7) +
+    geom_text(aes(label = ifelse(Persen >= 5, sprintf("%.0f%%", Persen), "")),
+              position = position_stack(vjust = 0.5), size = 3.2, color = "white", fontface = "bold") +
+    scale_fill_manual(values = warna_kat) +
+    labs(title = sprintf("Kategori miskonsepsi (CDNN) menurut %s", tolower(VAR_H[[v]])),
+         x = NULL, y = "Persentase (%)", fill = "Kategori") +
+    theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+}
+# Profil satu kelompok, berdiri sendiri (untuk variabel deskriptif)
+plot_satu_kelompok <- function(v, lev) {
+  d <- dem[!is.na(dem[[v]]) & dem[[v]] == lev, ]
+  t <- table(factor(as.character(d$CDNN), levels = LVL_Y2))
+  df <- data.frame(Kategori = factor(LVL_Y2, levels = LVL_Y2), n = as.vector(t),
+                   Persen = 100 * as.vector(t) / sum(t))
+  ggplot(df, aes(Kategori, Persen, fill = Kategori)) +
+    geom_col(width = 0.6) +
+    geom_text(aes(label = sprintf("%.0f%%\n(n = %d)", Persen, n)), vjust = -0.3, size = 3.5) +
+    scale_fill_manual(values = warna_kat, guide = "none") +
+    scale_y_continuous(limits = c(0, 110), breaks = seq(0, 100, 25)) +
+    labs(title = sprintf("Kategori miskonsepsi (CDNN), %s %s", tolower(VAR_H[[v]]), lev),
+         subtitle = sprintf("n = %d mahasiswa", nrow(d)), x = NULL, y = "Persentase (%)") +
+    theme_minimal(base_size = 11)
+}
+p_h <- lapply(VAR_UJI, plot_demografi); names(p_h) <- VAR_UJI
+VAR_DESK <- setdiff(names(VAR_H), c(VAR_UJI, "Univ_label"))     # perguruan tinggi: tabel saja
+p_kel <- list()
+for (v in VAR_DESK) for (lev in levels(droplevels(dem[[v]])))
+  p_kel[[paste(sub("_label", "", v), lev, sep = "_")]] <- plot_satu_kelompok(v, lev)
+p_box_gn <- ggplot(dem[!is.na(dem$Gn_label), ], aes(Gn_label, n_kode, fill = Gn_label)) +
+  geom_boxplot(width = 0.5, alpha = 0.8, outlier.shape = NA) +
+  geom_jitter(width = 0.08, height = 0.15, alpha = 0.2, size = 1, color = "#1F3864") +
+  scale_fill_manual(values = c("Laki-laki" = "#1F3864", "Perempuan" = "#E8703A")) +
+  labs(title = "Jumlah kode miskonsepsi menurut jenis kelamin", x = NULL,
+       y = sprintf("Jumlah kode (0-%d)", length(misc_cols))) +
+  theme_minimal(base_size = 12) + theme(legend.position = "none")
+for (v in names(p_h)) { print(p_h[[v]])
+  ggsave(file.path(dir_h, sprintf("RQ2c_%s.png", sub("_label", "", v))), p_h[[v]],
+         width = 7, height = 5, dpi = 300, bg = "white") }
+for (nm in names(p_kel)) { print(p_kel[[nm]])
+  ggsave(file.path(dir_h, sprintf("RQ2c_%s.png", gsub(" ", "_", nm))), p_kel[[nm]],
+         width = 5, height = 4.5, dpi = 300, bg = "white") }
+print(p_box_gn)
+ggsave(file.path(dir_h, "RQ2c_boxplot_kode_gender.png"), p_box_gn, width = 7, height = 5, dpi = 300, bg = "white")
+
+# ── H.6 Simpan ──────────────────────────────────────────────
+write.csv(ring_kat,  file.path(dir_h, "RQ2c_uji_kategori.csv"), row.names = FALSE)
+write.csv(ring_kode, file.path(dir_h, "RQ2c_uji_jumlah_kode.csv"), row.names = FALSE)
+saveRDS(list(data = dem[, c("ID", names(VAR_H), "CDNN", "CDM", "n_kode")],
+             kategori = hasil_kat, ringkas_kategori = ring_kat,
+             jumlah_kode = hasil_kode, ringkas_jumlah_kode = ring_kode, prevalensi_kode = prev_kode),
+        sprintf("RQ2C_%s.rds", KODE_RUN))
+cat(sprintf("\n✓ Section H selesai | folder %s/ dan RQ2C_%s.rds\n", dir_h, KODE_RUN))
+```
+
+
+
+# VISUALISASI PROFIL CDM (RQ2b): RADAR PENGUASAAN, RADAR MISKONSEPSI, FIGURE 7 
+```{r}
+# ============================================================
+# VISUALISASI PROFIL CDM (RQ2b): RADAR PENGUASAAN, RADAR MISKONSEPSI, FIGURE 7
+# [UBAH] Menggantikan tiga chunk lama:
+#   "RADAR CHART: PASANGAN SISWA SKOR SAMA, PROFIL PENGUASAAN BEDA"
+#   "RADAR CHART MISKONSEPSI: PASANGAN SISWA KATEGORI SAMA (New)"
+#   "FIGURE 7 (gaya Jielili dkk. 2026)"
+# [UBAH] Sumber profil = model CDM final (Tahap 8, s_fin), identik dengan label
+#        dan dengan aplikasi CDNN-Dx. Q = Q_item_aktif (non-hierarki).
+# [UBAH] Pemilihan pasangan deterministik (semua pasangan dihitung, tanpa sample()).
+# [UBAH] Radar miskonsepsi hanya menampilkan peluang pada kode yang DIDUKUNG
+#        pengecoh terpilih (prinsip MANIFES), titik besar = kode final.
+# [UBAH] Figure 7: kode per atribut diambil dari struktur Stage 2 model (spek_cdm),
+#        bukan mat_v1. Nilai = proporsi mahasiswa dengan kode final.
+# [HAPUS] Pemeriksaan dengan ID tetap (S3, S157), Q_item_v2, personparm(fit_s1).
+# Butuh: s_fin (Tahap 8) atau model_cdnn_final.rds, resp_B, opt_B, cdm_B,
+#        Q_item_aktif, spek_cdm, .struktur_stage2 (R1), konsep_cols, misc_cols, item_cols.
+# ============================================================
+library(ggplot2)
+cat(strrep("=", 60), "\nVISUALISASI PROFIL CDM (RQ2b)\n", strrep("=", 60), "\n\n", sep = "")
+dir_r <- "outputs_rq2b"; if (!dir.exists(dir_r)) dir.create(dir_r)
+if (!exists("s_fin")) {
+  s_fin <- skor_cdm(readRDS("model_cdnn_final.rds")$model_cdm, resp_B, opt_B)
+}
+id_r        <- rownames(resp_B)
+mastery_mp  <- as.matrix(s_fin$mastery_mp)[id_r, konsep_cols]
+mastery_map <- as.matrix(s_fin$mastery_map)[id_r, konsep_cols]
+misc_tampil <- as.matrix(s_fin$misc_mp)[id_r, misc_cols] * as.matrix(s_fin$manifes)[id_r, misc_cols]
+# Kode tidak teridentifikasi di Stage 2 (peluang sama persis untuk semua pemilih opsinya, misalnya M31 = 0,5)
+mod_ni <- if (exists("m_cdm")) m_cdm else readRDS("model_cdnn_final.rds")$model_cdm
+kode_ni <- setdiff(mod_ni$kode_ni_terdeteksi, s_fin$kode_bukti_langsung)   # kosong bila KODE_NI = "BUKTI_LANGSUNG"
+if (length(s_fin$kode_bukti_langsung))
+  cat("Kode yang didiagnosis dari bukti langsung (tidak teridentifikasi di Stage 2):",
+      paste(s_fin$kode_bukti_langsung, collapse = ", "), "\n")
+misc_tampil[, kode_ni] <- 0           # tidak ditampilkan di radar: nilainya bukan hasil estimasi
+kode_final  <- as.matrix(s_fin$misc_map)[id_r, misc_cols]
+skor_total  <- rowSums(as.matrix(resp_B[id_r, item_cols]))
+y2_r        <- factor(as.character(cdm_B$y2[id_r]), levels = LVL_Y2)
+
+# ── R.0 coord_radar: poligon bergaris lurus ─────────────────
+coord_radar <- function(theta = "x", start = 0, direction = 1) {
+  theta <- match.arg(theta, c("x", "y")); r <- if (theta == "x") "y" else "x"
+  ggproto("CoordRadar", CoordPolar, theta = theta, r = r, start = start,
+          direction = sign(direction), is_linear = function(coord) TRUE)
+}
+tutup_poligon <- function(df, grup) do.call(rbind, lapply(split(df, df[[grup]]), function(d) rbind(d, d[1, ])))
+
+radar_dua <- function(M, id1, id2, sumbu, judul, subjudul, titik_besar = NULL, ukuran = 10) {
+  df <- data.frame(Sumbu = factor(rep(sumbu, 2), levels = sumbu),
+                   Nilai = c(M[id1, sumbu], M[id2, sumbu]),
+                   Mahasiswa = rep(c(id1, id2), each = length(sumbu)))
+  df$Final <- if (is.null(titik_besar)) FALSE else
+    c(titik_besar[id1, sumbu], titik_besar[id2, sumbu]) == 1
+  br <- seq(0.2, 1, 0.2)
+  lab <- data.frame(Sumbu = factor(sumbu[1], levels = sumbu), Nilai = br, label = sprintf("%.1f", br))
+  ggplot(tutup_poligon(df, "Mahasiswa"), aes(Sumbu, Nilai, group = Mahasiswa, color = Mahasiswa, fill = Mahasiswa)) +
+    geom_polygon(alpha = 0.13, linewidth = 0.8) +
+    geom_point(aes(size = Final)) +
+    scale_size_manual(values = c(`FALSE` = 1.4, `TRUE` = 3), guide = "none") +
+    geom_text(data = lab, aes(Sumbu, Nilai, label = label), inherit.aes = FALSE,
+              size = 2.5, color = "grey40", hjust = -0.15, vjust = -0.3) +
+    coord_radar() + scale_y_continuous(limits = c(0, 1), breaks = br) +
+    labs(title = judul, subtitle = subjudul, x = NULL, y = NULL) +
+    theme_minimal(base_size = ukuran) +
+    theme(legend.position = "bottom", legend.title = element_blank(), axis.text.y = element_blank())
+}
+
+# ── R.1 Pasangan skor total sama, profil penguasaan berbeda ──
+# Polarisasi kelas laten: sebagian besar mahasiswa berada di 111111 atau 000000
+# (kemampuan umum dominan). Pasangan contoh HANYA dipilih di antara mahasiswa
+# berprofil campuran (1-5 atribut dikuasai), agar contoh tidak berupa dua kutub
+# ekstrem yang tidak representatif.
+mod_r <- if (exists("m_cdm")) m_cdm else readRDS("model_cdnn_final.rds")$model_cdm
+prior_r <- setNames(mod_r$par1$prior, apply(mod_r$par1$pola, 1, paste, collapse = ""))
+n_kuasai <- rowSums(mastery_map)
+cat(sprintf("Polarisasi: prior kelas 111111 = %.3f, 000000 = %.3f (jumlah %.3f)\n",
+            prior_r["111111"], prior_r["000000"], prior_r["111111"] + prior_r["000000"]))
+cat(sprintf("Mahasiswa berprofil campuran (1-5 atribut): %d dari %d (%.1f%%)\n",
+            sum(n_kuasai %in% 1:5), length(n_kuasai), 100 * mean(n_kuasai %in% 1:5)))
+id_campuran <- id_r[n_kuasai %in% 1:5]
+ketidakpastian <- rowMeans(1 - abs(2 * mastery_mp - 1))   # 0 = yakin, 1 = semua atribut ~0,5
+pasangan_skor <- do.call(rbind, lapply(sort(unique(skor_total)), function(s) {
+  idx <- intersect(id_r[skor_total == s], id_campuran); if (length(idx) < 2) return(NULL)
+  D <- as.matrix(dist(mastery_mp[idx, , drop = FALSE])); D[lower.tri(D, diag = TRUE)] <- NA
+  U <- outer(ketidakpastian[idx], ketidakpastian[idx], "+") / 2
+  pilih <- function(M, jenis) { if (all(is.na(M))) return(NULL)
+    p <- which(M == max(M, na.rm = TRUE), arr.ind = TRUE)[1, ]
+    data.frame(Skor = s, id1 = idx[p[1]], id2 = idx[p[2]], Jarak = M[p[1], p[2]], Jenis = jenis) }
+  rbind(pilih(D, "Model yakin"), pilih(ifelse(U > 0.3, D, NA), "Model ragu"))
+}))
+pilihan_skor <- do.call(rbind, lapply(c("Model yakin", "Model ragu"), function(j)
+  head(pasangan_skor[pasangan_skor$Jenis == j, ][order(-pasangan_skor$Jarak[pasangan_skor$Jenis == j]), ], 3)))
+cat("Pasangan skor sama dengan profil penguasaan paling berbeda (keduanya berprofil campuran):\n"); print(pilihan_skor, row.names = FALSE)
+
+for (i in seq_len(nrow(pilihan_skor))) {
+  b <- pilihan_skor[i, ]
+  p <- radar_dua(mastery_mp, b$id1, b$id2, konsep_cols,
+                 sprintf("Skor total sama = %d | jarak profil = %.2f", b$Skor, b$Jarak),
+                 sprintf("%s vs %s (%s)", b$id1, b$id2, tolower(b$Jenis)))
+  print(p)
+  ggsave(file.path(dir_r, sprintf("radar_penguasaan_%d_skor%d.png", i, b$Skor)), p,
+         width = 6, height = 6, dpi = 300, bg = "white")
+}
+
+# Rincian pasangan pertama: butir benar per atribut (Q_item_aktif)
+b1 <- pilihan_skor[1, ]
+cat(sprintf("\nRincian %s vs %s (skor %d):\n", b1$id1, b1$id2, b1$Skor))
+rinci <- t(sapply(c(b1$id1, b1$id2), function(id) sapply(konsep_cols, function(a) {
+  it <- item_cols[Q_item_aktif[item_cols, a] == 1]
+  sprintf("%d/%d (MAP %d)", sum(resp_B[id, it]), length(it), mastery_map[id, a]) })))
+print(noquote(rinci))
+
+cat("\nSkor total 12-18: jumlah atribut dikuasai (MAP)\n")
+idx_t <- skor_total >= 12 & skor_total <= 18
+print(table(Jumlah_atribut = rowSums(mastery_map[idx_t, ])))
+cat(sprintf("Profil ekstrem (0 atau 6 atribut): %d dari %d (%.1f%%)\n",
+            sum(rowSums(mastery_map[idx_t, ]) %in% c(0, 6)), sum(idx_t),
+            100 * mean(rowSums(mastery_map[idx_t, ]) %in% c(0, 6))))
+
+# ── R.2 Pasangan kategori sama, profil miskonsepsi berbeda ──
+pasangan_misc <- do.call(rbind, lapply(LVL_Y2, function(k) {
+  idx <- id_r[y2_r == k]; if (length(idx) < 2) return(NULL)
+  D <- as.matrix(dist(misc_tampil[idx, , drop = FALSE])); D[lower.tri(D, diag = TRUE)] <- NA
+  p <- which(D == max(D, na.rm = TRUE), arr.ind = TRUE)[1, ]
+  data.frame(Kategori = k, id1 = idx[p[1]], id2 = idx[p[2]], Jarak = D[p[1], p[2]],
+             Kode_final_1 = sum(kode_final[idx[p[1]], ]), Kode_final_2 = sum(kode_final[idx[p[2]], ]))
+}))
+cat("\nPasangan kategori sama dengan profil miskonsepsi paling berbeda:\n"); print(pasangan_misc, row.names = FALSE)
+for (i in seq_len(nrow(pasangan_misc))) {
+  b <- pasangan_misc[i, ]
+  relevan <- misc_cols[misc_tampil[b$id1, ] > 0.01 | misc_tampil[b$id2, ] > 0.01]
+  if (length(relevan) < 3) relevan <- misc_cols
+  p <- radar_dua(misc_tampil, b$id1, b$id2, relevan,
+                 sprintf("Kategori sama = %s | jarak profil = %.2f", b$Kategori, b$Jarak),
+                 sprintf("%s (%d kode) vs %s (%d kode). Titik besar = kode final",
+                         b$id1, b$Kode_final_1, b$id2, b$Kode_final_2),
+                 titik_besar = kode_final, ukuran = 8)
+  print(p)
+  ggsave(file.path(dir_r, sprintf("radar_miskonsepsi_%s.png", b$Kategori)), p,
+         width = 7, height = 7, dpi = 300, bg = "white")
+}
+
+# ── R.3 Figure 7: ESTIMASI PREVALENSI kode miskonsepsi per atribut, SEMUA mahasiswa ──
+# [UBAH] Profil kelompok = rata-rata peluang posterior CDM (estimasi prevalensi berbasis
+# model, sah untuk tingkat kelompok). Profil individu tetap memakai kode final (MANIFES).
+# Kode tidak teridentifikasi: peluangnya tidak bermakna, diganti proporsi pemilih opsinya.
+prev_r <- as.matrix(s_fin$misc_mp)[id_r, misc_cols]
+prev_r[, kode_ni] <- as.matrix(s_fin$manifes)[id_r, kode_ni, drop = FALSE]
+# [UBAH] Konsisten dengan G3 (Stage 2 untuk semua mahasiswa) dan prinsip bahwa
+# miskonsepsi dapat dimiliki mahasiswa yang menguasai atribut. Satu tampilan saja.
+fig7 <- list(); ring7 <- list()
+cat("Kode tidak teridentifikasi di Stage 2:", if (length(kode_ni)) paste(kode_ni, collapse = ", ") else "tidak ada", "\n")
+for (a in konsep_cols) {
+  st <- .struktur_stage2(a, spek_cdm, item_cols, misc_cols); if (is.null(st)) next
+  nm <- id_r
+  kode_a <- st$kode[order(as.numeric(gsub("[^0-9]", "", st$kode)))]
+  prop_a  <- colMeans(prev_r[nm, kode_a, drop = FALSE])                 # estimasi prevalensi
+  final_a <- colMeans(kode_final[nm, kode_a, drop = FALSE])             # pembanding: proporsi kode final
+  ring7[[a]] <- data.frame(Atribut = a, Kode = kode_a, N = length(nm), Estimasi_prevalensi = round(prop_a, 3),
+                           Proporsi_kode_final = round(final_a, 3),
+                           Teridentifikasi = !kode_a %in% kode_ni)
+  d <- data.frame(Kode = factor(kode_a, levels = rev(kode_a)), Prop = prop_a,
+                  Label = ifelse(kode_a %in% kode_ni, sprintf("%.2f*", prop_a), sprintf("%.2f", prop_a)))
+  fig7[[a]] <- ggplot(d, aes(Kode, Prop)) +
+    geom_col(fill = "#E8703A", width = 0.7) +
+    geom_text(aes(label = Label), hjust = -0.15, size = 2.8) +
+    coord_flip() + scale_y_continuous(limits = c(0, 1.08), breaks = seq(0, 1, 0.2)) +
+    labs(title = sprintf("%s: estimasi prevalensi kode miskonsepsi terkait atribut %s", a, a),
+         subtitle = sprintf("Rata-rata peluang posterior CDM, N = %d%s", length(nm),
+                            if (any(kode_a %in% kode_ni)) " | * tidak teridentifikasi, proporsi pemilih opsinya" else ""),
+         x = NULL, y = "Estimasi prevalensi") +
+    theme_minimal(base_size = 9) +
+    theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+  print(fig7[[a]])
+  ggsave(file.path(dir_r, sprintf("figure7_%s.png", a)), fig7[[a]], width = 7, height = 6, dpi = 300, bg = "white")
+}
+ring7 <- do.call(rbind, ring7)
+write.csv(ring7, file.path(dir_r, "figure7_proporsi_kode.csv"), row.names = FALSE)
+saveRDS(list(prior_kelas = sort(prior_r, decreasing = TRUE), proporsi_campuran = mean(n_kuasai %in% 1:5),
+             pasangan_skor = pilihan_skor, pasangan_misc = pasangan_misc, figure7 = ring7),
+        sprintf("RQ2B_VIS_%s.rds", KODE_RUN))
+cat(sprintf("\n✓ Visualisasi profil selesai | folder %s/\n", dir_r))
+```
+
+# TAHAP 9: EKSPOR OBJEK UNTUK CDNN-Dx (R SHINY) 
+```{r}
+# ============================================================
+# TAHAP 9: EKSPOR OBJEK UNTUK CDNN-Dx (R SHINY)
+# ============================================================
+cat(strrep("=", 60), "\nTAHAP 9. EKSPOR OBJEK SHINY\n", strrep("=", 60), "\n\n", sep = "")
+dir_shiny <- "shiny_cdnn_dx"; if (!dir.exists(dir_shiny)) dir.create(dir_shiny)
+simpan_shiny <- function(obj, nama) { saveRDS(obj, file.path(dir_shiny, nama)); cat("  ✓", nama, "\n") }
+ev9 <- readRDS(sprintf("EVAL6D_%s.rds", KODE_RUN))
+k_B <- paste0("ANN_", ev9$SKEMA_UTAMA, "_B"); k_A <- sub("_B$", "_A", k_B)
+
+# Kode yang tidak teridentifikasi di Stage 2 (peluang sama untuk semua pemilih opsinya)
+# (kode yang ditangani dengan bukti langsung, KODE_NI = "BUKTI_LANGSUNG", tidak termasuk)
+kode_ni <- setdiff(m_cdm$kode_ni_terdeteksi, s_fin$kode_bukti_langsung)
+
+# ── 9.1 Objek profil (cdm_*_shiny) ──────────────────────────
+dem_pt <- data.frame(ID = as.character(demografi_raw$ID), PT = as.character(demografi_raw$Univ.),
+                     stringsAsFactors = FALSE)
+# [TAMBAH] Bukti mentah dari lembar jawaban (tanpa model)
+#   prop_benar      : proporsi soal benar per atribut (= fitur prop_A* input ANN)
+#   pilih_kode      : jumlah soal yang pengecohnya (terpetakan ke kode) dipilih
+#   kesempatan_kode : jumlah soal yang punya minimal satu pengecoh untuk kode itu
+hitung_bukti_mentah <- function(resp01, opt, Q_prop, mat_full) {
+  r  <- as.matrix(resp01[, item_cols])
+  pb <- sapply(konsep_cols, function(a) rowMeans(r[, item_cols[Q_prop[item_cols, a] == 1], drop = FALSE]))
+  pb <- matrix(pb, nrow = nrow(r), dimnames = list(rownames(resp01), konsep_cols))
+  mm <- as.matrix(mat_full[, misc_cols]); rn <- intersect(colnames(opt), rownames(mm))
+  pk <- as.matrix(opt[, rn]) %*% mm[rn, , drop = FALSE]
+  dimnames(pk) <- list(rownames(opt), misc_cols)
+  kes <- sapply(misc_cols, function(k) length(unique(sub("_[A-E]$", "", rownames(mm)[mm[, k] == 1]))))
+  list(prop_benar = pb, pilih_kode = pk, kesempatan_kode = kes)
+}
+Q_prop9 <- readRDS("model_cdnn_final.rds")$Q_prop
+bukti9  <- list(B = hitung_bukti_mentah(resp_B, opt_B, Q_prop9, spek_cdm$mat_full),
+                A = hitung_bukti_mentah(resp_A, opt_A, Q_prop9, spek_cdm$mat_full))
+bukti_mentah <- function(kondisi) bukti9[[kondisi]]
+
+paket_profil <- function(s, y2_cdm, y2_cdnn, ids, kondisi) {
+  mm <- function(x) { x <- as.matrix(x)[ids, , drop = FALSE]; x }
+  tampil <- mm(s$misc_mp)[, misc_cols, drop = FALSE] * mm(s$manifes)[, misc_cols, drop = FALSE]
+  tampil[, kode_ni] <- 0            # kode tidak teridentifikasi: peluang 0,5 bukan hasil estimasi
+  list(kondisi         = kondisi,
+       mastery_prob_mp = mm(s$mastery_mp)[, konsep_cols, drop = FALSE],          # peluang penguasaan
+       y1              = as.data.frame(mm(s$mastery_map)[, konsep_cols, drop = FALSE]),
+       misc_prob_mp    = tampil,                                                  # peluang CDM, hanya kode didukung jawaban
+       misc_kode       = mm(s$misc_map)[, misc_cols, drop = FALSE],              # kode final (0/1)
+       n_kode          = rowSums(mm(s$misc_map)),
+       y2              = setNames(as.character(y2_cdm[ids]), ids),               # kategori dari kode CDM
+       y2_cdnn         = setNames(as.character(y2_cdnn[ids]), ids),              # kategori CDNN out-of-fold
+       kode_tidak_teridentifikasi = kode_ni,
+       manifes_ni      = mm(s$manifes)[, kode_ni, drop = FALSE],                 # memilih opsi kode tidak teridentifikasi
+       # [TAMBAH] dasar ESTIMASI PREVALENSI kelompok: peluang posterior CDM tanpa saringan
+       # (sah untuk tingkat kelompok), kecuali kode tidak teridentifikasi = memilih opsinya
+       misc_prevalensi = { pv <- mm(s$misc_mp)[, misc_cols, drop = FALSE]
+                           pv[, kode_ni] <- mm(s$manifes)[, kode_ni, drop = FALSE]; pv },
+       demografi       = dem_pt[dem_pt$ID %in% ids, , drop = FALSE],
+       # [TAMBAH] bukti mentah untuk radar: proporsi benar per atribut (garis kedua radar
+       # penguasaan) dan jumlah soal yang pengecoh kodenya dipilih (label radar miskonsepsi)
+       prop_benar      = bukti_mentah(kondisi)$prop_benar[ids, , drop = FALSE],
+       pilih_kode      = bukti_mentah(kondisi)$pilih_kode[ids, , drop = FALSE],
+       kesempatan_kode = bukti_mentah(kondisi)$kesempatan_kode,
+       sumber          = "Model CDM final (R1, G3, MANIFES); kategori CDNN = prediksi out-of-fold nested CV")
+}
+ids_B9 <- rownames(resp_B)
+cdnn_B <- setNames(rep(NA_character_, length(ids_B9)), ids_B9)
+cdnn_B[names(ev9$oof[[k_B]]$kelas)] <- as.character(ev9$oof[[k_B]]$kelas)
+cdm_B_shiny <- paket_profil(s_fin, cdm_B$y2, cdnn_B, ids_B9, "B")
+
+cat("9.1 Profil Kondisi A: kalibrasi CDM pada seluruh Kondisi A ...\n")
+m_A9 <- kalibrasi_cdm(resp_A, opt_A, spek_cdm, konsep_cols, misc_cols, item_cols, "A-final", verbose = FALSE)
+s_A9 <- skor_cdm(m_A9, resp_A, opt_A)
+ids_A9 <- rownames(resp_A)
+cdnn_A <- setNames(rep(NA_character_, length(ids_A9)), ids_A9)               # prediksi out-of-fold hanya
+cdnn_A[names(ev9$oof[[k_A]]$kelas)] <- as.character(ev9$oof[[k_A]]$kelas)    #   ada untuk mahasiswa uji (B)
+cdm_A_shiny <- paket_profil(s_A9, cdm_A$y2, cdnn_A, ids_A9, "A")
+tryCatch(cat(sprintf("    Kesesuaian y1 Kondisi A dengan label 4G: %.1f%%\n",
+              100 * mean(as.matrix(cdm_A_shiny$y1) == as.matrix(cdm_A$y1[ids_A9, ])))),
+         error = function(e) cat("    (cek y1 Kondisi A dilewati)\n"))
+cat(sprintf("    Kondisi B: %d mahasiswa | Kondisi A: %d mahasiswa | kode tidak teridentifikasi: %s\n",
+            length(ids_B9), length(ids_A9), if (length(kode_ni)) paste(kode_ni, collapse = ", ") else "-"))
+
+# ── 9.2 Objek kinerja (eval_*_shiny) ────────────────────────
+tambah_qwk <- function(e) { e$qwk <- unname(e$metrik["QWK"]); e$n <- length(ev9$y_ref)
+  e$keterangan <- "Prediksi out-of-fold nested CV 5 lipatan, label rujukan Kondisi B"; e }
+eval_B_shiny <- tambah_qwk(ev9$eval_B); eval_A_shiny <- tambah_qwk(ev9$eval_A)
+
+# ── 9.3 RQ2a dan baseline ───────────────────────────────────
+fmt_sel <- function(s) sprintf("%.3f [%.3f, %.3f]", s["Selisih"], s["CI_bawah"], s["CI_atas"])
+tab4 <- do.call(rbind, lapply(c("B", "A"), function(kd) do.call(rbind, lapply(SKEMA_RQ2A, function(sk) {
+  k <- paste0("ANN_", sk, "_", kd); r <- ev9$rq2a[ev9$rq2a$Model == k, ]
+  data.frame(Kondisi = kd, Skema = sk, QWK = r$QWK, CI_95 = r$QWK_CI95, F1_makro = r$F1_makro,
+             Akurasi = r$Akurasi,
+             Selisih_vs_TANPA = if (sk == "TANPA") "-" else
+               fmt_sel(boot_selisih(ev9$y_ref, ev9$oof[[k]]$kelas, ev9$oof[[paste0("ANN_TANPA_", kd)]]$kelas)),
+             Size_decay_per_lipatan = r$Konfigurasi_per_lipatan,
+             Model_utama = if (k == k_B) "Ya" else "", stringsAsFactors = FALSE)
+}))))
+riwayat_grid <- data.frame(Config = sprintf("size = %d, decay = %g", pil_fin$riwayat$size, pil_fin$riwayat$decay),
+                           size = pil_fin$riwayat$size, decay = pil_fin$riwayat$decay,
+                           QWK_dalam = round(pil_fin$riwayat$skor_dalam, 4))
+riwayat_grid <- riwayat_grid[order(riwayat_grid$size, riwayat_grid$decay), ]   # urutan grid, bukan urutan skor
+base9 <- if (!is.null(ev9$tambahan)) ev9$tambahan else ev9$baseline
+base9 <- rbind(ev9$baseline, base9[!base9$Model %in% ev9$baseline$Model, names(ev9$baseline), drop = FALSE])
+base9 <- base9[!base9$Model %in% "PEMETAAN_Q", ]                                 # versi tidak adil, tidak ditampilkan
+
+# ── 9.4 Kode miskonsepsi per atribut (struktur Stage 2 model) ──
+qmatrix_stage2 <- list(
+  kode_per_atribut = setNames(lapply(konsep_cols, function(a) {
+    st <- .struktur_stage2(a, spek_cdm, item_cols, misc_cols); if (is.null(st)) character(0) else st$kode }),
+    konsep_cols),
+  item_cols = item_cols, misc_cols = misc_cols, kode_tidak_teridentifikasi = kode_ni)
+
+# ── 9.5 Simpan ──────────────────────────────────────────────
+cat("\n9.5 File di folder", dir_shiny, ":\n")
+simpan_shiny(cdm_B_shiny, "cdm_B_shiny.rds");   simpan_shiny(cdm_A_shiny, "cdm_A_shiny.rds")
+simpan_shiny(eval_B_shiny, "eval_B_shiny.rds"); simpan_shiny(eval_A_shiny, "eval_A_shiny.rds")
+simpan_shiny(tab4, "tabel_4skema_optimasi.rds"); simpan_shiny(riwayat_grid, "riwayat_grid_cv.rds")
+simpan_shiny(base9, "baseline_cdnn.rds");       simpan_shiny(qmatrix_stage2, "qmatrix_stage2.rds")
+file.copy("model_cdnn_final.rds", file.path(dir_shiny, "model_cdnn_final.rds"), overwrite = TRUE)
+for (f in c("skor_cdm_app.R", "prediksi_cdnn.R"))
+  if (file.exists(f)) file.copy(f, file.path(dir_shiny, f), overwrite = TRUE)
+cat("  ✓ model_cdnn_final.rds, skor_cdm_app.R, prediksi_cdnn.R disalin\n")
+cat("\nSalin seluruh isi folder", dir_shiny, "ke folder aplikasi Shiny (menimpa file lama).\n")
+cat("File lama yang boleh dihapus dari folder Shiny: hasil_A.rds, hasil_B.rds, model_ann_terbaik.rds, fitur_config.rds\n")
+```
+
+
